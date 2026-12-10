@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import torch
@@ -45,6 +46,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..params import get_indexer_mqa_logits_elem_budget, use_self_sampling_gvr
+from . import floodgate_indexer_prep
 from .kernels import deterministic_indexer_projection
 from .params import DSAParams
 from .throwaway_topk import (
@@ -881,6 +883,9 @@ class Indexer(nn.Module):
         self.wq_b = self.wk = self.k_norm = self.weights_proj = self.rotary_emb = None
         self._fused_wk_wp_weight: Optional[torch.Tensor] = None
         self._indexer_bf16 = False
+        self.floodgate_rescaled = None
+        self.floodgate_k_cached = False
+        self.floodgate_prep_rope = None
         self._deterministic_projection = (
             os.environ.get("FORCE_DETERMINISTIC") == "1"
             or os.environ.get("FORCE_ATTENTION_KERNEL_DETERMINISTIC") == "1"
@@ -1600,6 +1605,9 @@ class Indexer(nn.Module):
             k_scale: Scaling factors, shape [total_tokens, head_dim // quant_block_size]
         """
         if metadata.kv_cache_manager is None or metadata.slot_mapping_fp8 is None:
+            return
+        if self.floodgate_k_cached:
+            self.floodgate_k_cached = False
             return
 
         k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
@@ -2668,7 +2676,11 @@ class Indexer(nn.Module):
             return F.linear(_to_float(hidden_states), self._fused_wk_wp_weight)
 
     def pre_indexer_proj(
-        self, qr: torch.Tensor, hidden_states: torch.Tensor, position_ids: torch.Tensor
+        self,
+        qr: torch.Tensor,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        floodgate_step: Optional[SimpleNamespace] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Pure token-wise projections (CUDA-graph-capturable).
 
@@ -2695,6 +2707,13 @@ class Indexer(nn.Module):
             hidden_states_bf = hidden_states.unquantized_hidden_states
         else:
             hidden_states_bf = hidden_states
+        if floodgate_indexer_prep.applies(self, hidden_states_bf, qr, floodgate_step):
+            return floodgate_indexer_prep.pre_indexer_proj(
+                self, qr, hidden_states_bf, position_ids, floodgate_step
+            )
+        self.floodgate_rescaled = None
+        self.floodgate_k_cached = False
+        self.floodgate_prep_rope = None
         fused_out = self._project_k_and_weights(hidden_states_bf)
         indexer_k, weights = fused_out.split([self.head_dim, self.n_heads], dim=-1)
         # Cast indexer_k back to model dtype for downstream ops (k_norm, RoPE,

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 from typing import TYPE_CHECKING, List, Optional
 
@@ -21,6 +22,7 @@ from tensorrt_llm.logger import logger
 
 from ..hooks import MLASparseHooks, register_mla_sparse_hooks
 from ..mixed_precision_high_rows import store_mixed_precision_high_rows
+from . import floodgate_indexer_prep, floodgate_unfused_v2
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSABackendForwardArgs
 
@@ -139,6 +141,31 @@ def forward_generation_sparse_attn(
     indexer_intermediates: Optional[List[torch.Tensor]] = None,
 ) -> torch.Tensor:
     if get_sm_version() >= 100:
+        gen_attn_override = None
+        if floodgate_unfused_v2.applies(self, attn_metadata, q.shape[0], indexer_intermediates):
+            vabs = floodgate_unfused_v2.v_absorb_applies(self)
+            gen_attn_override = functools.partial(
+                floodgate_unfused_v2.run,
+                self,
+                attn_metadata,
+                indexer_intermediates,
+                v_absorb_next=vabs,
+            )
+            if vabs:
+                gen_attn_override.v_absorb = functools.partial(
+                    floodgate_unfused_v2.v_absorb, self, attn_metadata
+                )
+            if floodgate_unfused_v2.rope_enabled():
+                gen_attn_override.fused_rope = functools.partial(
+                    floodgate_unfused_v2.rope, self, attn_metadata
+                )
+                gen_attn_override.bmm_fp8_q = functools.partial(
+                    floodgate_unfused_v2.bmm_fp8_q, self, attn_metadata
+                )
+                gen_attn_override.bmm_fp8_q_run = floodgate_unfused_v2.bmm_fp8_q_run
+                gen_attn_override.quant_q_buffer = functools.partial(
+                    floodgate_unfused_v2.prep_quant_q, self, attn_metadata
+                )
         return self.forward_absorption_generation(
             q,
             compressed_kv,
@@ -148,6 +175,7 @@ def forward_generation_sparse_attn(
             position_ids=position_ids,
             latent_cache=latent_cache,
             sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=indexer_intermediates),
+            gen_attn_override=gen_attn_override,
         )
     return forward_sparse_mla_kvcache_bf16(
         self,
@@ -300,7 +328,12 @@ def forward_dsa_proj(
     # as a 5th element so the FP4 dispatch can forward it to the kernel;
     # the FP8 path ignores it in _forward_dsa_attn.
     q_fp8, k_fp8, k_scale, weights, q_scale = self.mqa.indexer.pre_indexer_proj(
-        qr, hidden_states, position_ids
+        qr,
+        hidden_states,
+        position_ids,
+        floodgate_step=floodgate_indexer_prep.step_inputs(
+            self, attn_metadata, qr.shape[0], q, latent_cache
+        ),
     )
 
     return [
@@ -625,6 +658,7 @@ class DSAHooks(MLASparseHooks):
 
     def initialize(self, mla: MLA) -> None:
         initialize_sparse_attn(mla, self.short_seq_mha_threshold)
+        floodgate_unfused_v2.register_layer(mla)
         self.need_dense_mha = (
             self.need_dense_mha and mla.mapping.cp_size == 1 and mla.mqa.support_fused_rope()
         )

@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Rescale FP8 indexer queries and head weights so that fp16 accumulation cannot overflow."""
+
+from typing import Optional, Tuple
+
+import torch
+import triton  # type: ignore[import]
+import triton.language as tl  # type: ignore[import]
+from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait  # type: ignore[import]
+
+# Largest |q| after rescaling: 128 * 0.875 * 448 (the largest e4m3 key) < 65504 (fp16 max).
+FP16_SAFE_Q_MAX = 0.875
+# Bound on every |q . k| (and every partial sum) after rescaling by the L2 norm: by Cauchy-Schwarz,
+# |q . k| <= ||q|| * ||k|| <= ||q|| * sqrt(D) * 448, kept below 59000 (fp16 max 65504, minus slack).
+FP16_SAFE_DOT = 59000.0
+
+
+@triton.jit
+def _rescale_tokens_kernel(
+    q_ptr,
+    w_ptr,
+    q_out_ptr,
+    w_out_ptr,
+    clear_ptr,
+    unit_ptr,
+    q_max,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    L2: tl.constexpr,
+    CLEAR: tl.constexpr,
+    CLEAR_P2: tl.constexpr,
+    UNIT: tl.constexpr,
+    PDL: tl.constexpr,
+):
+    if PDL:
+        # The next kernel may launch now; this one ends only after the kernel before it.
+        gdc_launch_dependents()
+    tok = tl.program_id(0).to(tl.int64)
+    heads = tl.arange(0, H)
+    offs = (tok * H + heads)[:, None] * D + tl.arange(0, D)[None, :]
+    x = tl.load(q_ptr + offs).to(tl.float32)
+    if L2:
+        mag = tl.maximum(tl.sqrt(tl.sum(x * x, axis=1)), 1e-30)
+    else:
+        mag = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-30)
+    shift = tl.maximum(tl.ceil(tl.log2(mag / q_max)), 0.0)
+    tl.store(q_out_ptr + offs, (x * tl.exp2(-shift)[:, None]).to(tl.float8e4nv))
+    w = tl.load(w_ptr + tok * H + heads) * tl.exp2(shift)
+    w_abs_sum = tl.maximum(tl.sum(tl.abs(w), axis=0), 1e-30)
+    unit = tl.exp2(-tl.ceil(tl.log2(w_abs_sum)))
+    w_out = w * unit
+    tl.store(w_out_ptr + tok * H + heads, w_out.to(w_out_ptr.dtype.element_ty))
+    if UNIT:
+        tl.store(unit_ptr + tok, unit)
+    if PDL:
+        # The kernel before may still read the buffer cleared below (a previous fused decode
+        # launch's attention reads its row states): clear it only once that kernel has ended.
+        gdc_wait()
+    if CLEAR > 0:
+        words = tl.arange(0, CLEAR_P2)
+        tl.store(
+            clear_ptr + tok * CLEAR + words, tl.zeros([CLEAR_P2], tl.int32), mask=words < CLEAR
+        )
+
+
+def rescale_fp8_tokens(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    bound: str = "l2",
+    w_dtype: torch.dtype = torch.float32,
+    clear: Optional[torch.Tensor] = None,
+    pdl: bool = False,
+    unit: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Rescale e4m3 indexer queries ``[..., H, D]`` and their head weights ``[..., H]`` by powers
+    of two for fp16 accumulation.
+
+    Each (token, head) query row is scaled (rows already within the bound are unchanged) and its
+    weight by the inverse, so that every q.k with an e4m3 key, and every partial sum of it, stays
+    below the fp16 maximum: with ``bound="l2"`` its L2 norm is brought to at most
+    59000 / (sqrt(D) * 448) (Cauchy-Schwarz with the largest possible key), with ``"amax"`` its
+    largest magnitude to at most 0.875 (128 * 0.875 * 448 < 65504). The L2 bound shifts rows
+    with outliers about 4 bits less, so fewer elements become subnormal. Each token's weights are
+    then scaled by
+    one power of two so that their absolute sum is in (0.5, 1], which keeps every partial sum
+    of ``sum_h w[h] * relu(q[h] . k)`` below the same bound; a token's scores change by that
+    power of two only, so their order is kept. Query values that leave the e4m3 normal range
+    are rounded to subnormals (or zero), i.e. to multiples of 2^-9, which for queries quantized
+    to the full FP8 range is comparable to the step of their original quantization.
+
+    The weights are returned as ``w_dtype``. ``clear``, an optional contiguous int32
+    ``[tokens, words]`` buffer, is zeroed in the same launch. ``unit``, an optional fp32
+    ``[>= tokens]`` buffer, receives each token's power of two applied to its weights (its scores'
+    unit: the factor between the rescaled and the original ``sum_h w[h] * relu(q[h] . k)``).
+
+    With ``pdl`` the launch is a programmatic dependent of the kernel before it (whose inputs
+    must be complete before that kernel's own dependency point: the queries and weights come
+    from earlier kernels) and lets the next kernel launch at once; it still ends only after
+    the kernel before it, so a dependent that waits for it also waits for that kernel.
+    """
+    assert q.dtype == torch.float8_e4m3fn and q.is_contiguous()
+    h, d = q.shape[-2], q.shape[-1]
+    assert h & (h - 1) == 0 and d & (d - 1) == 0, "heads and head dim must be powers of two"
+    n_tokens = q.numel() // (h * d)
+    assert weights.numel() == n_tokens * h
+    assert bound in ("l2", "amax")
+    q_max = FP16_SAFE_DOT / (d**0.5 * 448.0) if bound == "l2" else FP16_SAFE_Q_MAX
+    q_out = torch.empty_like(q)
+    w_out = torch.empty(weights.shape, dtype=w_dtype, device=weights.device)
+    words = 0
+    if clear is not None:
+        assert clear.dtype == torch.int32 and clear.is_contiguous()
+        assert clear.shape[0] == n_tokens
+        words = clear.numel() // n_tokens
+    if unit is not None:
+        assert unit.dtype == torch.float32 and unit.is_contiguous() and unit.shape[0] >= n_tokens
+    _rescale_tokens_kernel[(n_tokens,)](
+        q,
+        weights.float().contiguous(),
+        q_out,
+        w_out,
+        clear if clear is not None else q_out,
+        unit if unit is not None else q_out,
+        q_max,
+        H=h,
+        D=d,
+        L2=bound == "l2",
+        CLEAR=words,
+        CLEAR_P2=triton.next_power_of_2(max(words, 1)),
+        UNIT=unit is not None,
+        PDL=pdl,
+        launch_pdl=pdl,
+    )
+    return q_out, w_out
+
+
+__all__ = ["FP16_SAFE_DOT", "FP16_SAFE_Q_MAX", "rescale_fp8_tokens"]

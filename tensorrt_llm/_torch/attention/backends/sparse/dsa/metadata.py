@@ -303,6 +303,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._cached_block_table_gen = None
         self._cached_req_idx_ctx = None
         self._cached_req_idx_gen = None
+        # Per-step transient state for Floodgate Unfused V2 (zero cross-step persistent state).
+        self.floodgate_fused_row_lens = None
+        self.floodgate_scan_plans = None
+        self.floodgate_unfused_selection = None
+        self.floodgate_rope_inputs = None
+        self.floodgate_deferred_split = None
         # Cross-layer fan-out of the DSA index remap (TRTLLM_DISABLE_DSA_GROUP_REMAP).
         # `_group_remap_struct` is the (static) full+shared indexer
         # group layout; `_group_remap_batched` holds the current forward's
@@ -495,6 +501,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.kv_cache_manager.prepare_sparse_batch(self.request_ids)
         super().prepare()
         self._invalidate_pool_view_cache()
+        self.floodgate_fused_row_lens = None
+        self.floodgate_scan_plans = None
+        self.floodgate_unfused_selection = None
+        self.floodgate_rope_inputs = None
+        self.floodgate_deferred_split = None
 
         # Get kv lengths
         assert self.kv_cache_params.use_cache is True, "DSA requires use_cache to be True"
