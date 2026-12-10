@@ -687,8 +687,13 @@ def run(
     else:
         q_fp8, _, _, weights, _ = indexer_intermediates
         start = md.num_ctx_tokens
-        idx_q, idx_w = rescale_fp8_tokens(q_fp8[start : start + rows], weights[start : start + rows])
-        states.zero_()
+        idx_q, idx_w = rescale_fp8_tokens(
+            q_fp8[start : start + rows].contiguous(),
+            weights[start : start + rows],
+            w_dtype=torch.float16,
+            clear=states,
+            pdl=_pdl(),
+        )
 
     idx_kv = manager.get_indexer_k_cache_buffers(indexer.layer_idx)
     idx_bt = md.indexer_k_cache_block_offsets[
