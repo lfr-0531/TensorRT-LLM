@@ -501,11 +501,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.kv_cache_manager.prepare_sparse_batch(self.request_ids)
         super().prepare()
         self._invalidate_pool_view_cache()
-        self.floodgate_fused_row_lens = None
-        self.floodgate_scan_plans = None
-        self.floodgate_unfused_selection = None
-        self.floodgate_rope_inputs = None
-        self.floodgate_deferred_split = None
 
         # Get kv lengths
         assert self.kv_cache_params.use_cache is True, "DSA requires use_cache to be True"
@@ -1667,6 +1662,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # (replay does not re-run this).
         self._group_remap_batched.clear()
         self.nvfp4_mla_context_fp8_scratch = None
+        self.floodgate_fused_row_lens = None
+        self.floodgate_scan_plans = None
+        self.floodgate_unfused_selection = None
+        self.floodgate_rope_inputs = None
+        self.floodgate_deferred_split = None
 
     def _ensure_pool_view_cached(self):
         """Compute and cache values used by
