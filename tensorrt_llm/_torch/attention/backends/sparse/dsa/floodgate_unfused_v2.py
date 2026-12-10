@@ -196,15 +196,19 @@ def bmm_reserve_sms(rows: int, heads: int, latent: int) -> int:
     return max(0, min(BMM_RESERVE_MAX_SMS, free))
 
 
+def bmm_fp8_q_early() -> bool:
+    """Whether the FP8-output q-absorb BMM triggers PDL dependents at its start."""
+    return os.environ.get(BMM_FP8Q_EARLY_ENV, "1") == "1"
+
+
 def bmm_fp8_q_run(mat_a: torch.Tensor, mat_b: torch.Tensor, output: torch.Tensor) -> None:
     """Run Blackwell BF16->FP8 q-absorb BMM with fixed decode tactic and PDL early release."""
     from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
 
     heads, rows, latent = output.shape
     ops._check_bf16_bmm_fp8out_args(output)
-    early = os.environ.get(BMM_FP8Q_EARLY_ENV, "1") == "1"
     runner = ops.CuteDSLBf16BlackwellBmmFp8OutRunner(
-        early_dependents=early, reserve_sms=bmm_reserve_sms(rows, heads, latent)
+        early_dependents=bmm_fp8_q_early(), reserve_sms=bmm_reserve_sms(rows, heads, latent)
     )
     runner([mat_a, mat_b, output], tactic=bmm_fp8_q_tactic(rows))
 
@@ -224,9 +228,9 @@ def prep_rope(mla, attn_metadata, rows: int, mla_q, latent_cache) -> Optional[Si
         mqa.get_local_layer_idx(md)
     )
     device = mla_q.device
-    key = (heads, device)
     cap = 1 << (rows - 1).bit_length()
-    if key not in _prep_quant_q or _prep_quant_q[key].shape[0] < cap:
+    key = (heads, cap, device)
+    if key not in _prep_quant_q:
         _prep_quant_q[key] = torch.empty(
             cap, heads, mla.kv_lora_rank + mla.qk_rope_head_dim, dtype=torch.uint8, device=device
         )
@@ -594,6 +598,7 @@ def run_attend_only(
     *,
     defer: bool,
     attend_epoch: int = 0,
+    attend_q_early: Optional[bool] = None,
 ) -> None:
     """Kernel 2: temporary variable-K FP8 sparse MLA decode attention over :class:`FloodgateSelection`.
 
@@ -605,13 +610,14 @@ def run_attend_only(
         UnfusedV2DecodeRunner,
     )
 
+    q_early = selection.attend_q_early if attend_q_early is None else attend_q_early
     UnfusedV2DecodeRunner.run(
         q, pool, md._cached_block_table_gen, selection.idx_q, selection.idx_w, None,
         selection.idx_kv, selection.idx_bt, selection.kv_lens, out, mla.softmax_scale,
         selection.k_cap, lists=selection.topk_indices_global, states=selection.states,
         sample_stride=0, topk=selection.topk, mla_block_scale=selection.block_scale,
         mla_block_offset=selection.block_offset, rows_per_request=selection.rows_per_request,
-        attend_only=True, attend_early=False, attend_q_early=selection.attend_q_early, pdl=_pdl(),
+        attend_only=True, attend_early=False, attend_q_early=q_early, pdl=_pdl(),
         row_cluster_pairs=0, pair_rows=selection.pair_rows, scan_rows=selection.att_scan_rows,
         attend_epoch=attend_epoch, umma_ptx=True, split_combine_defer=defer,
     )  # fmt: skip
@@ -655,7 +661,11 @@ def run(
         shift = (block_offset - sel.block_offset) * manager.tokens_per_block
         assert shift >= 0, "shared layer must follow its selecting layer in the KV pool"
         sel.attends += 1
-        run_attend_only(mla, md, q, pool[shift:], out, sel, defer=defer, attend_epoch=sel.attends)
+        # Shared layers run RopeQuantAppendRunner right before attend_only, so wait for PDL before reading Q.
+        run_attend_only(
+            mla, md, q, pool[shift:], out, sel, defer=defer, attend_epoch=sel.attends,
+            attend_q_early=False,
+        )
         split = UnfusedV2DecodeRunner.deferred_split
         md.floodgate_deferred_split = (split, out.data_ptr()) if split is not None else None
         return out.view(rows, mla.num_heads_tp * mla.kv_lora_rank)
@@ -691,7 +701,7 @@ def run(
         pair_mode != "0"
         and n >= 2
         and mla.num_heads_tp <= 64
-        and UnfusedV2DecodeRunner.pair_rows_allowed(rows, n, mla.num_heads_tp)
+        and UnfusedV2DecodeRunner.default_pair_rows(mla.num_heads_tp, n, scan_rows, stride)
     )
     rope_saved = getattr(md, "floodgate_rope_inputs", None)
     md.floodgate_rope_inputs = None
