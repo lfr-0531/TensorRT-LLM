@@ -14,10 +14,8 @@ contract (zero per-request persistent state, complementing ``ThrowawayPrefillTop
    index semantics with no separate remap kernel.
 2. Kernel 2 (:func:`run_attend_only`, ``sparse_mla/varlen_decode_fp8.py``):
    Temporary variable-length FP8 sparse MLA decode attention kernel consuming
-   :class:`FloodgateSelection`, paired with deferred split-KV combine in :func:`v_absorb` for
-   small batches (``<= 8`` rows) and ``VAbsorbRunner`` for ``<= 32`` rows. Designed as a drop-in
-   seam so Kernel 2 can be removed once production ``trtllm-gen`` sparse MLA supports variable
-   per-row ``kept_counts``.
+   :class:`FloodgateSelection`. Designed as a drop-in seam so Kernel 2 can be removed once
+   production ``trtllm-gen`` sparse MLA supports variable per-row ``kept_counts``.
 
 Opt-in via ``TRTLLM_FLOODGATE_UNFUSED_V2=1`` (SM100 / SM103, FP8 KV cache).
 """
@@ -25,7 +23,6 @@ Opt-in via ``TRTLLM_FLOODGATE_UNFUSED_V2=1`` (SM100 / SM103, FP8 KV cache).
 from __future__ import annotations
 
 import dataclasses
-import functools
 import os
 from types import SimpleNamespace
 from typing import Dict, Optional, Tuple
@@ -44,18 +41,12 @@ SCAN_PLAN_ENV = "TRTLLM_FLOODGATE_SCAN_PLAN"
 SCAN_ROWS_ENV = "TRTLLM_FLOODGATE_SCAN_ROWS"
 PAIR_ROWS_ENV = "TRTLLM_FLOODGATE_PAIR_ROWS"
 PDL_ENV = "TRTLLM_FLOODGATE_PDL"
-VABS_ENV = "TRTLLM_FLOODGATE_VABS"
-VABS_FP8_ENV = "TRTLLM_FLOODGATE_VABS_FP8"
-VABS_DEFER_ROWS_ENV = "TRTLLM_FLOODGATE_VABS_DEFER_ROWS"
-VABS_MAX_ROWS_ENV = "TRTLLM_FLOODGATE_VABS_MAX_ROWS"
 
 DEFAULT_STRIDE = 8
 DEFAULT_Z = 0.5
 BMM_FP8Q_MIN_ROWS = 32
 BMM_SMALL_TILE_ROWS = 64
 PREP_ROPE_MIN_ROWS = 8
-VABS_DEFER_ROWS = 8
-VABS_MAX_ROWS = 32
 WIDE_SCAN_TOKENS_32 = 400_000
 WIDE_SCAN_TOKENS_64 = 200_000
 
@@ -72,7 +63,6 @@ def _step_state(md) -> SimpleNamespace:
             scan_plans=None,
             selection=None,
             rope_inputs=None,
-            deferred_split=None,
             rescaled=None,
             k_cached_layer=-1,
             prep_rope=None,
@@ -179,13 +169,12 @@ def _rope_in_kernel(mla) -> bool:
     return _rope_mode() == "2" and getattr(mla.mqa, "indexer", None) is not None
 
 
-@functools.lru_cache(maxsize=None)
-def _sm_count(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 def bmm_fp8_q(mla, attn_metadata, rows: int) -> bool:
     """Whether the q-absorb BMM writes FP8 query latents directly into ``quant_q_buffer``."""
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
+
+    if not hasattr(ops, "CuteDSLBf16BlackwellBmmFp8OutRunner"):
+        return False
     min_rows = _min_rows(BMM_FP8Q_ENV, 1 if mla.num_heads_tp >= 128 else BMM_FP8Q_MIN_ROWS)
     return min_rows > 0 and rows >= min_rows and _rope_in_kernel(mla)
 
@@ -209,7 +198,12 @@ def prep_rope(mla, attn_metadata, rows: int, mla_q, latent_cache) -> Optional[Si
     md = attn_metadata
     min_rows = _min_rows(PREP_ROPE_ENV, PREP_ROPE_MIN_ROWS)
     heads = mla.num_heads_tp
-    if min_rows == 0 or rows < min_rows or heads not in (64, 128) or not _rope_in_kernel(mla):
+    if (
+        min_rows == 0
+        or rows < min_rows
+        or not (0 < heads <= 128 and heads % 16 == 0)
+        or not _rope_in_kernel(mla)
+    ):
         return None
     mqa = mla.mqa
     manager = md.kv_cache_manager
@@ -350,7 +344,7 @@ def _step_applies(mla, md, num_gen_tokens: int) -> bool:
             getattr(mla, "v_b_proj", None) is None
             or mla.v_b_proj.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         )
-        and heads <= 128
+        and 0 < heads <= 128
         and heads % 16 == 0
         and mla.kv_lora_rank + mla.qk_rope_head_dim == 576
         and not getattr(md, "is_ragged_verify", False)
@@ -457,71 +451,6 @@ def indexer_prep_states(mla, attn_metadata, num_tokens: int) -> Optional[torch.T
     return states
 
 
-def _vabs_weights(mla) -> Optional[SimpleNamespace]:
-    if os.environ.get(VABS_ENV, "1") == "0":
-        return None
-    w = getattr(mla, "v_b_proj", None)
-    w8 = scale = None
-    if w is not None and w.dtype == torch.float8_e4m3fn:
-        w8, scale = w, getattr(mla, "v_b_proj_scale", None)
-        w = getattr(mla, "v_b_proj_dequant", None)
-    if w is None or w.dtype != torch.bfloat16 or w.dim() != 3:
-        return None
-    if w.shape[1] % 128 != 0 or w.shape[2] != mla.kv_lora_rank:
-        return None
-    fp8 = (
-        os.environ.get(VABS_FP8_ENV, "1") != "0"
-        and w8 is not None
-        and scale is not None
-        and w8.is_contiguous()
-        and scale.is_contiguous()
-    )
-    return SimpleNamespace(w=w, w8=w8 if fp8 else None, scale=scale if fp8 else None)
-
-
-def v_absorb_applies(mla) -> bool:
-    return _vabs_weights(mla) is not None
-
-
-def _vabs_defer(rows: int) -> bool:
-    return rows <= int(os.environ.get(VABS_DEFER_ROWS_ENV, str(VABS_DEFER_ROWS)))
-
-
-def _vabs_fp8_fits(split, heads: int, v: int, sms: int) -> bool:
-    attending = 2 * -(-split.rows * split.split_kv * split.slot_heads // 128)
-    return attending + heads * (v // 128) <= sms
-
-
-def v_absorb(mla, attn_metadata, latent: torch.Tensor, out: torch.Tensor) -> bool:
-    """Run Floodgate V absorb (combining deferred split-KV partials when present)."""
-    from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.v_absorb import VAbsorbRunner
-
-    st = _step_state(attn_metadata)
-    deferred = st.deferred_split
-    st.deferred_split = None
-    weights = _vabs_weights(mla)
-    if weights is None:
-        assert deferred is None, "deferred split-KV combine requires Floodgate V absorb"
-        return False
-    rows, heads, v = out.shape
-    max_rows = int(os.environ.get(VABS_MAX_ROWS_ENV, str(VABS_MAX_ROWS)))
-    if deferred is None:
-        if rows > max_rows:
-            return False
-        VAbsorbRunner.run(out, w=weights.w, latent=latent.view(rows, heads, mla.kv_lora_rank), pdl=_pdl())
-        return True
-    split, target_ptr = deferred
-    assert target_ptr == latent.data_ptr() and split.rows == rows
-    w8, scale = weights.w8, weights.scale
-    if w8 is not None and not _vabs_fp8_fits(split, heads, v, _sm_count(out.device.index)):
-        w8 = scale = None
-    VAbsorbRunner.run(
-        out, w=weights.w, w8=w8, w_scale=scale, workspace=split.workspace,
-        split_kv=split.split_kv, lse_off=split.lse_off, slot_heads=split.slot_heads, pdl=_pdl(),
-    )  # fmt: skip
-    return True
-
-
 def run_scan_only(
     mla,
     md,
@@ -599,7 +528,6 @@ def run_attend_only(
     out: torch.Tensor,
     selection: FloodgateSelection,
     *,
-    defer: bool,
     attend_epoch: int = 0,
     attend_q_early: Optional[bool] = None,
 ) -> None:
@@ -622,7 +550,7 @@ def run_attend_only(
         mla_block_offset=selection.block_offset, rows_per_request=selection.rows_per_request,
         attend_only=True, attend_early=False, attend_q_early=q_early, pdl=_pdl(),
         row_cluster_pairs=0, pair_rows=selection.pair_rows, scan_rows=selection.att_scan_rows,
-        attend_epoch=attend_epoch, umma_ptx=True, split_combine_defer=defer,
+        attend_epoch=attend_epoch, umma_ptx=True, split_combine_defer=False,
     )  # fmt: skip
 
 
@@ -631,17 +559,12 @@ def run(
     attn_metadata,
     indexer_intermediates,
     quant_q_buffer: torch.Tensor,
-    *,
-    v_absorb_next: bool = False,
 ) -> torch.Tensor:
     """Execute Floodgate Unfused V2 decode for a selecting or shared DSA MLA layer."""
     from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import (
         rescale_fp8_tokens,
     )
     from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.v2_scan_fp8 import V2ScanRunner
-    from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.varlen_decode_fp8 import (
-        VarlenSparseMlaDecodeRunner,
-    )
 
     md = attn_metadata
     st = _step_state(md)
@@ -660,7 +583,6 @@ def run(
         (rows, mla.num_heads_tp, mla.kv_lora_rank), dtype=torch.bfloat16, device=q.device
     )
     n = rows // md.num_generations
-    defer = bool(v_absorb_next and _vabs_defer(rows))
 
     if mqa.indexer is None:
         sel: FloodgateSelection = st.selection
@@ -670,11 +592,8 @@ def run(
         sel.attends += 1
         # Shared layers run RopeQuantAppendRunner right before attend_only, so wait for PDL before reading Q.
         run_attend_only(
-            mla, md, q, pool[shift:], out, sel, defer=defer, attend_epoch=sel.attends,
-            attend_q_early=False,
+            mla, md, q, pool[shift:], out, sel, attend_epoch=sel.attends, attend_q_early=False
         )
-        split = VarlenSparseMlaDecodeRunner.deferred_split
-        st.deferred_split = (split, out.data_ptr()) if split is not None else None
         return out.view(rows, mla.num_heads_tp * mla.kv_lora_rank)
 
     indexer = mqa.indexer
@@ -735,9 +654,7 @@ def run(
         rope_qkv=rope_qkv, max_len=max_len,
     )
     st.selection = sel
-    run_attend_only(mla, md, q, pool, out, sel, defer=defer, attend_epoch=0)
-    split = VarlenSparseMlaDecodeRunner.deferred_split
-    st.deferred_split = (split, out.data_ptr()) if split is not None else None
+    run_attend_only(mla, md, q, pool, out, sel, attend_epoch=0)
     return out.view(rows, mla.num_heads_tp * mla.kv_lora_rank)
 
 
@@ -838,15 +755,15 @@ def forward_generation(
         )
     _run_rope()
 
-    vabs = v_absorb_applies(mla)
-    attn_out_latent = run(
-        mla, attn_metadata, indexer_intermediates, quant_q_buffer, v_absorb_next=vabs
-    )
+    attn_out_latent = run(mla, attn_metadata, indexer_intermediates, quant_q_buffer)
     fused_q = None
     attn_out_latent = attn_out_latent.view([-1, mla.num_heads_tp_cp, mla.kv_lora_rank])
     attn_output = output.view([num_tokens, mla.num_heads_tp_cp, mla.v_head_dim])
 
-    if vabs and v_absorb(mla, attn_metadata, attn_out_latent, attn_output):
+    v_up_override = getattr(mla, "_absorption_v_up_override", None)
+    if v_up_override is not None and v_up_override(
+        attn_out_latent.view(num_tokens, -1), attn_output
+    ):
         return output
 
     if mla.v_b_proj.dtype == torch.bfloat16:
@@ -886,6 +803,4 @@ __all__ = [
     "run",
     "run_attend_only",
     "run_scan_only",
-    "v_absorb",
-    "v_absorb_applies",
 ]

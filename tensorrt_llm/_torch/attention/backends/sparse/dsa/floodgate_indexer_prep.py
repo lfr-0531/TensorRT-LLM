@@ -46,7 +46,10 @@ def applies(
         and not indexer.use_fp4
         and not indexer._indexer_bf16
         and indexer.head_dim == 128
-        and indexer.rope_dim == 64
+        and (
+            (indexer.rope_dim == 64 and indexer.rotary_emb is not None)
+            or (indexer.rope_dim == 0 and indexer.rotary_emb is None)
+        )
         and indexer.n_heads & (indexer.n_heads - 1) == 0
         and indexer.n_heads <= 128
         and hidden_states.dtype == torch.bfloat16
@@ -144,6 +147,7 @@ def _mla_rope_append(
     block_scale,
     block_offset,
     MH: tl.constexpr,
+    MH_P2: tl.constexpr,
     NOPE: tl.constexpr,
     TPB: tl.constexpr,
 ):
@@ -161,14 +165,22 @@ def _mla_rope_append(
         cs = mcs_ptr + pos.to(tl.int64) * 128 + 2 * p
         c = tl.load(cs)
         s = tl.load(cs + 1)
-        h = tl.arange(0, MH)
+        h = tl.arange(0, MH_P2)
+        in_h = h < MH
         d = tl.arange(0, 64)
-        q = tl.load(mq_ptr + tok64 * mq_stride + h[:, None] * (NOPE + 64) + NOPE + d[None, :])
-        x, y = tl.split(tl.reshape(q.to(tl.float32), [MH, 32, 2]))
+        q = tl.load(
+            mq_ptr + tok64 * mq_stride + h[:, None] * (NOPE + 64) + NOPE + d[None, :],
+            mask=in_h[:, None],
+            other=0.0,
+        )
+        x, y = tl.split(tl.reshape(q.to(tl.float32), [MH_P2, 32, 2]))
         a, b = _mla_rope_pair(x, y, c[None, :], s[None, :])
-        qr = tl.reshape(tl.join(a, b), [MH, 64]).to(tl.float8e4nv)
-        tl.store(qq_ptr + (tok64 * MH + h[:, None]) * 576 + 512 + d[None, :],
-                 qr.to(tl.uint8, bitcast=True))  # fmt: skip
+        qr = tl.reshape(tl.join(a, b), [MH_P2, 64]).to(tl.float8e4nv)
+        tl.store(
+            qq_ptr + (tok64 * MH + h[:, None]) * 576 + 512 + d[None, :],
+            qr.to(tl.uint8, bitcast=True),
+            mask=in_h[:, None],
+        )
         blk = tl.load(bt_ptr + req.to(tl.int64) * bt_stride + pos // TPB)
         prow = pool_ptr + ((blk.to(tl.int64) * block_scale + block_offset) * TPB + pos % TPB) * 576
         lrow = lat_ptr + tok64 * lat_stride
@@ -198,13 +210,14 @@ def _mla_rope_kernel(
     block_scale,
     block_offset,
     MH: tl.constexpr,
+    MH_P2: tl.constexpr,
     NOPE: tl.constexpr,
     TPB: tl.constexpr,
 ):
     """:func:`_mla_rope_append` alone, one program per row."""
     _mla_rope_append(
         tl.program_id(0), mq_ptr, mq_stride, lat_ptr, lat_stride, mcs_ptr, kvl_ptr, bt_ptr,
-        bt_stride, pool_ptr, qq_ptr, rows, n, block_scale, block_offset, MH, NOPE, TPB,
+        bt_stride, pool_ptr, qq_ptr, rows, n, block_scale, block_offset, MH, MH_P2, NOPE, TPB,
     )  # fmt: skip
 
 
@@ -283,6 +296,7 @@ def _indexer_prep_kernel(
     SPLITS: tl.constexpr,
     SPLITS_P2: tl.constexpr,
     H: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
     NEOX: tl.constexpr,
     RESCALE: tl.constexpr,
     CLEAR: tl.constexpr,
@@ -290,6 +304,7 @@ def _indexer_prep_kernel(
     SCATTER: tl.constexpr,
     MROPE: tl.constexpr,
     MH: tl.constexpr,
+    MH_P2: tl.constexpr,
     NOPE: tl.constexpr,
     TPB: tl.constexpr,
 ):
@@ -299,7 +314,6 @@ def _indexer_prep_kernel(
     N: tl.constexpr = 128 + H
     splits = tl.arange(0, SPLITS_P2)
     in_s = splits < SPLITS
-    pos = tl.load(pos_ptr + tok).to(tl.int64)
     r32 = tl.arange(0, 32)
     n64 = tl.arange(0, 64)
     h = tl.arange(0, H)
@@ -309,8 +323,10 @@ def _indexer_prep_kernel(
     else:
         e1 = 2 * r32
         e2 = 2 * r32 + 1
-    c = tl.load(cos_sin_ptr + pos * 64 + r32)
-    s = tl.load(cos_sin_ptr + pos * 64 + 32 + r32)
+    if HAS_ROPE:
+        pos = tl.load(pos_ptr + tok).to(tl.int64)
+        c = tl.load(cos_sin_ptr + pos * 64 + r32)
+        s = tl.load(cos_sin_ptr + pos * 64 + 32 + r32)
 
     if tl.program_id(1) == 0:
         d128 = tl.arange(0, 128)
@@ -339,7 +355,8 @@ def _indexer_prep_kernel(
             k_rot2 = tl.reshape(k_rot, [32, 2])
             k1 = tl.sum(tl.where(tl.arange(0, 2)[None, :] == 0, k_rot2, 0.0), axis=1)
             k2 = tl.sum(tl.where(tl.arange(0, 2)[None, :] == 1, k_rot2, 0.0), axis=1)
-        k1, k2 = _rope_pair(k1, k2, c, s)
+        if HAS_ROPE:
+            k1, k2 = _rope_pair(k1, k2, c, s)
         kamax = tl.maximum(
             tl.maximum(tl.max(tl.abs(k1), axis=0), tl.max(tl.abs(k2), axis=0)),
             tl.max(tl.abs(k_pass), axis=0),
@@ -379,7 +396,8 @@ def _indexer_prep_kernel(
             ),
             axis=0,
         )
-        q1, q2 = _rope_pair(q1, q2, c[None, :], s[None, :])
+        if HAS_ROPE:
+            q1, q2 = _rope_pair(q1, q2, c[None, :], s[None, :])
         qamax = tl.maximum(
             tl.maximum(tl.max(tl.abs(q1), axis=1), tl.max(tl.abs(q2), axis=1)),
             tl.max(tl.abs(qp), axis=1),
@@ -425,7 +443,7 @@ def _indexer_prep_kernel(
     elif MROPE:
         _mla_rope_append(
             tok, mq_ptr, mq_stride, lat_ptr, lat_stride, mcs_ptr, kvl_ptr, bt_ptr, bt_stride,
-            pool_ptr, qq_ptr, rope_rows, rope_n, block_scale, block_offset, MH, NOPE, TPB,
+            pool_ptr, qq_ptr, rope_rows, rope_n, block_scale, block_offset, MH, MH_P2, NOPE, TPB,
         )  # fmt: skip
 
 
@@ -471,7 +489,7 @@ def _mla_rope_args(rope: Optional[SimpleNamespace], dummy: torch.Tensor) -> Simp
     if rope is None:
         return SimpleNamespace(
             args=(dummy, 0, dummy, 0, dummy, dummy, dummy, 0, dummy, dummy, 0, 1, 0, 0),
-            constexprs=dict(MH=1, NOPE=0, TPB=1),
+            constexprs=dict(MH=1, MH_P2=1, NOPE=0, TPB=1),
         )
     rows, heads = rope.quant_q.shape[:2]
     nope = rope.mla_q.shape[-1] // heads - 64
@@ -488,7 +506,9 @@ def _mla_rope_args(rope: Optional[SimpleNamespace], dummy: torch.Tensor) -> Simp
             rope.pool.view(torch.uint8), rope.quant_q.view(torch.uint8), rows, rope.n,
             rope.block_scale, rope.block_offset,
         ),
-        constexprs=dict(MH=heads, NOPE=nope, TPB=rope.tokens_per_block),
+        constexprs=dict(
+            MH=heads, MH_P2=triton.next_power_of_2(heads), NOPE=nope, TPB=rope.tokens_per_block
+        ),
     )  # fmt: skip
 
 
@@ -541,14 +561,18 @@ def prep(
         cache_args = (k_fp8, k_fp8, k_fp8, 0, 1, 1, 1, 0, 0, 0, 0)
     mrope = _mla_rope_args(rope, part)
     rope_emb = indexer.rotary_emb
+    has_rope = rope_emb is not None and indexer.rope_dim == 64
+    pos_arg = position_ids.reshape(-1) if has_rope else part
+    cs_arg = rope_emb.rotary_cos_sin.view(rope_emb.max_positions, -1) if has_rope else part
     _indexer_prep_kernel[(m, 3 if rope is not None else 2)](
-        part, q, position_ids.reshape(-1), rope_emb.rotary_cos_sin.view(rope_emb.max_positions, -1),
+        part, q, pos_arg, cs_arg,
         indexer.k_norm.weight, indexer.k_norm.bias, q_fp8, q_scale, k_fp8, k_scale, weights,
         rq, rw, states if rescale else weights, cache_args[0], cache_args[1], cache_args[2],
         m, states.shape[0] if rescale else 0, cache_args[3], *cache_args[4:], q.stride(0),
         indexer.k_norm.variance_epsilon, indexer.weight_scale_factor,
         FP16_SAFE_DOT / (128**0.5 * 448.0), *mrope.args, SPLITS=splits,
-        SPLITS_P2=triton.next_power_of_2(splits), H=h, NEOX=rope_emb.is_neox, RESCALE=rescale,
+        SPLITS_P2=triton.next_power_of_2(splits), H=h, HAS_ROPE=has_rope,
+        NEOX=rope_emb.is_neox if has_rope else False, RESCALE=rescale,
         CLEAR=clear_words, CLEAR_P2=triton.next_power_of_2(max(clear_words, 1)), SCATTER=scatter,
         MROPE=rope is not None, **mrope.constexprs, num_warps=4,
     )  # fmt: skip

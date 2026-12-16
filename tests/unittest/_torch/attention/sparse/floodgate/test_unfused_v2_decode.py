@@ -11,7 +11,6 @@ import torch
 from tensorrt_llm._torch.attention.backends.sparse.dsa import floodgate_unfused_v2 as fgv2
 from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import V2ScanRunner
 from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import rescale_fp8_tokens
-from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.v_absorb import VAbsorbRunner
 from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.varlen_decode_fp8 import (
     VarlenSparseMlaDecodeRunner,
 )
@@ -363,6 +362,9 @@ def test_opt_in_disabled_by_default(monkeypatch):
         (128, 64, 64, 4, 8192, False),
         (64, 32, 4, 1, 8192, False),
         (64, 32, 16, 4, 8192, True),
+        # Kimi-K3.1-Pro (96H DEP8 and 48H TP2 with 32 indexer heads)
+        (96, 32, 8, 1, 8192, False),
+        (48, 32, 8, 1, 8192, False),
         # Dense short-context path (no sample gate below 2113 keys)
         (128, 64, 4, 1, 1024, False),
     ],
@@ -442,20 +444,18 @@ def test_unfused_v2_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair
     assert cos > 0.999, f"Unfused V2 MLA cosine too low: {cos}"
 
 
-def test_unfused_v2_deferred_v_absorb_and_cuda_graph():
-    """Verify deferred split-KV V absorb (<=8 rows) and CUDA Graph capture/replay."""
+def test_unfused_v2_cuda_graph_capture_and_replay():
+    """Verify two-kernel (scan_only + attend_only) CUDA Graph capture and replay."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("Blackwell SM100+ required")
 
     device = torch.device("cuda:0")
-    heads, idx_heads, num_reqs, ctx, v_dim = 128, 64, 8, 8192, 128
+    heads, idx_heads, num_reqs, ctx = 128, 64, 8, 8192
     inp = _make_decode_inputs(num_reqs, 1, ctx, heads, idx_heads, seed=77, device=device)
     rows = inp["rows"]
     k_cap = 8192
     lists, states = V2ScanRunner.scratch(rows, k_cap, device)
     out_lat = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
-    v_b_proj = (torch.randn(heads, v_dim, 512, device=device) * 0.1).to(torch.bfloat16)
-    out_v = torch.empty((rows, heads, v_dim), dtype=torch.bfloat16, device=device)
 
     def _step():
         states.zero_()
@@ -471,31 +471,121 @@ def test_unfused_v2_deferred_v_absorb_and_cuda_graph():
             inp["idx_bt"], inp["kv_lens"], out_lat, inp["scale"], k_cap, lists=lists, states=states,
             sample_stride=0, topk=2048, rows_per_request=1, attend_only=True, attend_early=False,
             attend_q_early=True, pdl=True, row_cluster_pairs=0, umma_ptx=True,
-            split_combine_defer=True,
-        )
-        split = VarlenSparseMlaDecodeRunner.deferred_split
-        assert split is not None
-        VAbsorbRunner.run(
-            out_v, w=v_b_proj, workspace=split.workspace, split_kv=split.split_kv,
-            lse_off=split.lse_off, slot_heads=split.slot_heads, pdl=True,
+            split_combine_defer=False,
         )
 
-    # Eager warm-up + reference
     _step()
     torch.cuda.synchronize()
-    eager_v = out_v.clone()
+    eager_lat = out_lat.clone()
     ref_lat = _reference_sparse_mla(inp["q"], inp["kv_pool"], lists, states[:rows, 0], inp["scale"])
-    ref_v = torch.einsum("rhl,hvl->rhv", ref_lat, v_b_proj.float())
     cos = torch.nn.functional.cosine_similarity(
-        eager_v.float().reshape(-1), ref_v.reshape(-1), dim=0
+        eager_lat.float().reshape(-1), ref_lat.reshape(-1), dim=0
     ).item()
-    assert cos > 0.999, f"Deferred V absorb cosine too low: {cos}"
+    assert cos > 0.999, f"Unfused V2 CUDA Graph cosine too low: {cos}"
 
-    # CUDA Graph capture + replay
-    out_v.zero_()
+    out_lat.zero_()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         _step()
     g.replay()
     torch.cuda.synchronize()
-    assert torch.allclose(out_v.float(), eager_v.float(), atol=1e-2, rtol=1e-2)
+    assert torch.allclose(out_lat.float(), eager_lat.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("heads", [96, 48])
+def test_unfused_v2_kimi_k31_nope_prep_and_cuda_graph(heads):
+    """Verify Kimi-K3.1-Pro (96H DEP8 / 48H TP2): NoPE indexer prep + two-kernel CUDA Graph."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("Blackwell SM100+ required")
+
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import floodgate_indexer_prep as fgprep
+
+    device = torch.device("cuda:0")
+    rows, idx_heads, hidden, nope, tpb = 8, 32, 7168, 128, 64
+    gen = torch.Generator(device=device).manual_seed(900 + heads)
+
+    # 1) Position-free indexer prep (rope_dim=0, rotary_emb=None, position_ids=None) + NoPE MLA rope
+    hidden_states = torch.randn(rows, hidden, dtype=torch.bfloat16, device=device, generator=gen)
+    w_fused = torch.randn(128 + idx_heads, hidden, dtype=torch.float32, device=device, generator=gen) * 0.05
+    q_proj = torch.randn(rows, idx_heads * 128, dtype=torch.bfloat16, device=device, generator=gen) * 0.2
+    ln_w = torch.randn(128, dtype=torch.bfloat16, device=device, generator=gen)
+    ln_b = torch.randn(128, dtype=torch.bfloat16, device=device, generator=gen)
+    indexer = SimpleNamespace(
+        use_fp4=False,
+        _indexer_bf16=False,
+        head_dim=128,
+        rope_dim=0,
+        rotary_emb=None,
+        n_heads=idx_heads,
+        _fused_wk_wp_weight=w_fused,
+        k_norm=SimpleNamespace(weight=ln_w, bias=ln_b, variance_epsilon=1e-6),
+        weight_scale_factor=1.0 / (idx_heads**0.5),
+        layer_idx=0,
+    )
+    mla_q = torch.randn(rows, heads * (nope + 64), dtype=torch.bfloat16, device=device, generator=gen) * 0.2
+    latent = torch.randn(rows, 576, dtype=torch.bfloat16, device=device, generator=gen) * 0.2
+    cos_sin = torch.zeros(128, 128, dtype=torch.float32, device=device)
+    cos_sin[:, 0::2] = 1.0  # Kimi-K3.1 identity NoPE table
+    kv_lens = torch.full((rows,), 10, dtype=torch.int32, device=device)
+    bt = torch.arange(rows, dtype=torch.int32, device=device).view(rows, 1)
+    pool = torch.zeros(rows * tpb, 576, dtype=torch.uint8, device=device)
+    quant_q = torch.zeros(rows, heads, 576, dtype=torch.uint8, device=device)
+    rope_ns = SimpleNamespace(
+        mla_q=mla_q, latent=latent, cos_sin=cos_sin, kv_lens=kv_lens, block_table=bt,
+        pool=pool, block_scale=1, block_offset=0, tokens_per_block=tpb, quant_q=quant_q,
+        rows=rows, n=1,
+    )
+    part, splits = fgprep.wkwp_partials(hidden_states, w_fused)
+    q_fp8, k_fp8, k_scale, weights, q_scale = fgprep.prep(
+        indexer, part, splits, q_proj, None, states=None, k_cache=None, rope=rope_ns
+    )
+    torch.cuda.synchronize()
+    q_ref = q_proj.view(rows, idx_heads, 128).float()
+    q_amax = q_ref.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+    q_ref_scale = torch.pow(2.0, torch.ceil(torch.log2(q_amax / 448.0)))
+    assert torch.allclose(q_scale, q_ref_scale, rtol=0, atol=0)
+    assert torch.equal(
+        q_fp8.view(torch.uint8), (q_ref / q_ref_scale).to(torch.float8_e4m3fn).view(torch.uint8)
+    )
+    expected_qpe = mla_q.view(rows, heads, nope + 64)[..., nope:].to(torch.float8_e4m3fn)
+    assert torch.equal(quant_q[..., 512:], expected_qpe.view(torch.uint8))
+
+    # 2) Pure two-kernel decode + CUDA Graph for Kimi heads (96 / 48) without v_absorb
+    inp = _make_decode_inputs(rows, 1, 8192, heads, idx_heads, seed=800 + heads, device=device)
+    k_cap = 8192
+    lists, states = V2ScanRunner.scratch(rows, k_cap, device)
+    out_lat = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
+
+    def _step():
+        states.zero_()
+        V2ScanRunner.run(
+            inp["q"], inp["kv_pool"], inp["idx_bt"], inp["iq"], inp["iw"], None, inp["idx_kv"],
+            inp["idx_bt"], inp["kv_lens"], out_lat, inp["scale"], k_cap, lists=lists, states=states,
+            sample_stride=8, topk=2048, rows_per_request=1, states_cleared=True, pdl=True,
+            sample_z=0.5, row_cluster_pairs=0, scan_only=True, umma_ptx=True,
+            split_combine_defer=False,
+        )
+        VarlenSparseMlaDecodeRunner.run(
+            inp["q"], inp["kv_pool"], inp["idx_bt"], inp["iq"], inp["iw"], None, inp["idx_kv"],
+            inp["idx_bt"], inp["kv_lens"], out_lat, inp["scale"], k_cap, lists=lists, states=states,
+            sample_stride=0, topk=2048, rows_per_request=1, attend_only=True, attend_early=False,
+            attend_q_early=True, pdl=True, row_cluster_pairs=0, umma_ptx=True,
+            split_combine_defer=False,
+        )
+
+    _step()
+    torch.cuda.synchronize()
+    eager_lat = out_lat.clone()
+    ref_lat = _reference_sparse_mla(inp["q"], inp["kv_pool"], lists, states[:rows, 0], inp["scale"])
+    cos = torch.nn.functional.cosine_similarity(
+        eager_lat.float().reshape(-1), ref_lat.reshape(-1), dim=0
+    ).item()
+    assert cos > 0.999, f"Kimi-K3.1 heads={heads} cosine too low: {cos}"
+
+    out_lat.zero_()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        _step()
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.allclose(out_lat.float(), eager_lat.float(), atol=1e-2, rtol=1e-2)
