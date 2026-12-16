@@ -32,7 +32,6 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm.logger import logger
 
 UNFUSED_V2_ENV = "TRTLLM_FLOODGATE_UNFUSED_V2"
@@ -812,45 +811,32 @@ def forward_generation(
                 quant_q_buffer,
             )  # fmt: skip
 
-    rope_stream = mla.aux_stream
     if q_latent_fp8:
         bmm_fp8_q_run(
             q_nope.transpose(0, 1),
             k_b_proj_trans_bf16,
             quant_q_buffer.view(torch.float8_e4m3fn)[..., : mla.kv_lora_rank].transpose(0, 1),
         )
-        _run_rope()
     elif mla.k_b_proj_trans.dtype == torch.bfloat16:
         q_nope_out = fused_q[..., : mla.kv_lora_rank].transpose(0, 1)
-        maybe_execute_in_parallel(
-            lambda: mla._bmm_bf16_out(
-                q_nope.transpose(0, 1),
-                mla.k_b_proj_trans,
-                mla.k_b_proj_trans.transpose(1, 2),
-                q_nope_out,
-                mla._locality_domain_k_b_proj_trans_shards,
-            ),
-            _run_rope,
-            mla.ln_events[0],
-            mla.ln_events[1],
-            rope_stream,
+        mla._bmm_bf16_out(
+            q_nope.transpose(0, 1),
+            mla.k_b_proj_trans,
+            mla.k_b_proj_trans.transpose(1, 2),
+            q_nope_out,
+            mla._locality_domain_k_b_proj_trans_shards,
         )
     else:
         q_nope_out = fused_q[..., : mla.kv_lora_rank].transpose(0, 1)
-        maybe_execute_in_parallel(
-            lambda: fp8_block_scaling_bmm_out(
-                q_nope,
-                mla.k_b_proj_trans,
-                mla.k_b_proj_trans_scale,
-                q_nope_out,
-                mla.k_b_proj_trans_dequant,
-                mla.use_cute_dsl_blockscaling_bmm,
-            ),
-            _run_rope,
-            mla.ln_events[0],
-            mla.ln_events[1],
-            rope_stream,
+        fp8_block_scaling_bmm_out(
+            q_nope,
+            mla.k_b_proj_trans,
+            mla.k_b_proj_trans_scale,
+            q_nope_out,
+            mla.k_b_proj_trans_dequant,
+            mla.use_cute_dsl_blockscaling_bmm,
         )
+    _run_rope()
 
     vabs = v_absorb_applies(mla)
     attn_out_latent = run(
