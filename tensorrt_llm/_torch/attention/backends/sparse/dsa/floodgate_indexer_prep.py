@@ -515,16 +515,23 @@ def prep(
     k_scale = torch.empty(m, 1, dtype=torch.float32, device=device)
     weights = torch.empty(m, h, dtype=torch.float32, device=device)
     rescale = states is not None
+    step_state = getattr(rope, "step_state", None) if rope is not None else None
+    if step_state is None and k_cache is not None:
+        step_state = getattr(k_cache, "step_state", None)
+    layer_idx = getattr(indexer, "layer_idx", 0)
     if rescale:
         rq = _buffer(("rq", h), (m, h, 128), torch.float8_e4m3fn, device)
         rw = _buffer(("rw", h), (m, h), torch.float16, device)
         clear_words = states.numel() // states.shape[0]
-        indexer.floodgate_rescaled = SimpleNamespace(q=rq, w=rw, states=states, tokens=m)
+        rescaled = SimpleNamespace(q=rq, w=rw, states=states, tokens=m, layer_idx=layer_idx)
     else:
         rq, rw, clear_words = q_fp8, weights, 0
-        indexer.floodgate_rescaled = None
+        rescaled = None
     scatter = k_cache is not None
-    indexer.floodgate_k_cached = scatter
+    if step_state is not None:
+        step_state.rescaled = rescaled
+        step_state.k_cached_layer = layer_idx if scatter else -1
+        step_state.prep_rope = rope
     if scatter:
         cache = k_cache.cache
         assert cache.dim() == 4 and cache.dtype == torch.uint8
@@ -532,7 +539,6 @@ def prep(
                       *cache.stride())  # fmt: skip
     else:
         cache_args = (k_fp8, k_fp8, k_fp8, 0, 1, 1, 1, 0, 0, 0, 0)
-    indexer.floodgate_prep_rope = rope
     mrope = _mla_rope_args(rope, part)
     rope_emb = indexer.rotary_emb
     _indexer_prep_kernel[(m, 3 if rope is not None else 2)](
@@ -584,13 +590,14 @@ def step_inputs(
     latent_cache: Optional[torch.Tensor] = None,
 ) -> Optional[SimpleNamespace]:
     """Assemble per-step decode prep inputs (row states, index-K cache append, folded MLA RoPE)."""
-    from .floodgate_unfused_v2 import indexer_prep_states, prep_rope
+    from .floodgate_unfused_v2 import _step_state, indexer_prep_states, prep_rope
 
     indexer = getattr(mla.mqa, "indexer", None)
     md = attn_metadata
     decode_only = md is not None and md.num_contexts == 0
     if indexer is None or not enabled() or (tokens > MAX_TOKENS and not decode_only):
         return None
+    st = _step_state(md) if md is not None else None
     k_cache = None
     if (
         md is not None
@@ -604,6 +611,7 @@ def step_inputs(
             slot=md.slot_mapping_fp8,
             slot_scale=md.slot_mapping_scale,
             tokens=md.num_tokens,
+            step_state=st,
         )
     states = indexer_prep_states(mla, md, tokens)
     rope = None
@@ -614,7 +622,11 @@ def step_inputs(
         and tokens <= MAX_TOKENS
     ):
         rope = prep_rope(mla, md, tokens, mla_q, latent_cache)
-    return SimpleNamespace(states=states, k_cache=k_cache, rope=rope, decode_only=decode_only)
+        if rope is not None:
+            rope.step_state = st
+    return SimpleNamespace(
+        states=states, k_cache=k_cache, rope=rope, decode_only=decode_only, step_state=st
+    )
 
 
 __all__ = [

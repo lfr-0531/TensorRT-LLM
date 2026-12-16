@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import functools
 import os
 from typing import TYPE_CHECKING, List, Optional
 
@@ -141,31 +140,18 @@ def forward_generation_sparse_attn(
     indexer_intermediates: Optional[List[torch.Tensor]] = None,
 ) -> torch.Tensor:
     if get_sm_version() >= 100:
-        gen_attn_override = None
         if floodgate_unfused_v2.applies(self, attn_metadata, q.shape[0], indexer_intermediates):
-            vabs = floodgate_unfused_v2.v_absorb_applies(self)
-            gen_attn_override = functools.partial(
-                floodgate_unfused_v2.run,
+            return floodgate_unfused_v2.forward_generation(
                 self,
+                q,
+                compressed_kv,
+                k_pe,
                 attn_metadata,
-                indexer_intermediates,
-                v_absorb_next=vabs,
+                output,
+                position_ids=position_ids,
+                latent_cache=latent_cache,
+                indexer_intermediates=indexer_intermediates,
             )
-            if vabs:
-                gen_attn_override.v_absorb = functools.partial(
-                    floodgate_unfused_v2.v_absorb, self, attn_metadata
-                )
-            if floodgate_unfused_v2.rope_enabled():
-                gen_attn_override.fused_rope = functools.partial(
-                    floodgate_unfused_v2.rope, self, attn_metadata
-                )
-                gen_attn_override.bmm_fp8_q = functools.partial(
-                    floodgate_unfused_v2.bmm_fp8_q, self, attn_metadata
-                )
-                gen_attn_override.bmm_fp8_q_run = floodgate_unfused_v2.bmm_fp8_q_run
-                gen_attn_override.quant_q_buffer = functools.partial(
-                    floodgate_unfused_v2.prep_quant_q, self, attn_metadata
-                )
         return self.forward_absorption_generation(
             q,
             compressed_kv,
@@ -175,7 +161,6 @@ def forward_generation_sparse_attn(
             position_ids=position_ids,
             latent_cache=latent_cache,
             sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=indexer_intermediates),
-            gen_attn_override=gen_attn_override,
         )
     return forward_sparse_mla_kvcache_bf16(
         self,

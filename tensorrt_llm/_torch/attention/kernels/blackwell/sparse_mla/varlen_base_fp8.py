@@ -65,7 +65,6 @@ from .cp_async import (
     st_global_v8_b32,
     st_shared_v4_b32,
 )
-from .tile_trace import clock_lo, st_global_u32
 from .umma_issue import umma_2cta_f8
 
 
@@ -307,7 +306,6 @@ class FloodgateSparseMlaDecodeFP8:
         # tile with the lists' counts (see _list_bound) instead of the K bound.
         self.list_mask = False
         # Debug: SM-clock stamps of one CTA's per-tile events (``_tile_stamp``; CTA
-        # ``trace_cta``) at ``common_params.tile_trace`` (a subclass that provides the buffer sets
         # these).
         self.trace_tiles = False
         self.trace_cta = 0
@@ -524,1535 +522,9 @@ class FloodgateSparseMlaDecodeFP8:
             stream,
         )
 
-    @cute.jit
-    def run_with_softmax_stats(
-        self,
-        q_latent: cute.Tensor,
-        q_rope: cute.Tensor,
-        kv_pool: cute.Tensor,
-        sel_idx: cute.Tensor,
-        o: cute.Tensor,
-        lse: cute.Tensor,
-        softmax_stats: cute.Tensor,
-        workspace: cute.Tensor,
-        split_kv: cutlass.Int32,
-        cache_seqs: Optional[cute.Tensor],
-        kv_bounds: Optional[cute.Tensor],
-        cum_seq_lens_q: Optional[cute.Tensor],
-        block_split_kvs: Optional[cute.Tensor],
-        softmax_scale: cutlass.Float32,
-        output_scale: cutlass.Float32,
-        stream: cuda.CUstream,
-    ):
-        self._run(
-            q_latent,
-            q_rope,
-            kv_pool,
-            sel_idx,
-            o,
-            lse,
-            softmax_stats,
-            workspace,
-            split_kv,
-            cache_seqs,
-            kv_bounds,
-            cum_seq_lens_q,
-            block_split_kvs,
-            softmax_scale,
-            output_scale,
-            stream,
-        )
 
-    @cute.jit
-    def _run(
-        self,
-        q_latent: cute.Tensor,
-        q_rope: cute.Tensor,
-        kv_pool: cute.Tensor,
-        sel_idx: cute.Tensor,
-        o: cute.Tensor,
-        lse: cute.Tensor,
-        softmax_stats: Optional[cute.Tensor],
-        workspace: cute.Tensor,
-        split_kv: cutlass.Int32,
-        cache_seqs: Optional[cute.Tensor],
-        kv_bounds: Optional[cute.Tensor],
-        cum_seq_lens_q: Optional[cute.Tensor],
-        block_split_kvs: Optional[cute.Tensor],
-        softmax_scale: cutlass.Float32,
-        output_scale: cutlass.Float32,
-        stream: cuda.CUstream,
-    ):
-        """Execute the Multi-Head Latent Attention operation on the provided tensors.
 
-        The method handles:
-        1. Initialization of workspace for temporary split KV buffers
-        2. Validation of tensor data types
-        3. Initialization of hardware-specific parameters and memory layouts
-        4. Configuration of TMA (Tensor Memory Access) operations
-        5. Grid and work scheduling computation
-        6. Kernel launch(split KV kernel and reduction kernel) with appropriate parameters
 
-        :param q_latent: Fixed-Q query with shape
-            [num_head, latent_dim, seq_len_q, batch_size], or compact variable-Q
-            query with shape [num_head, latent_dim, total_q].
-        :type q_latent: cute.Tensor
-        :param q_rope: Fixed-Q query RoPE with shape
-            [num_head, rope_dim, seq_len_q, batch_size], or compact variable-Q
-            query RoPE with shape [num_head, rope_dim, total_q].
-        :type q_rope: cute.Tensor
-        :param c_latent: The key tensor with shape [seq_len_k, latent_dim, batch_size]
-        :type c_latent: cute.Tensor
-        :param c_rope: The key RoPE tensor with shape [seq_len_k, rope_dim, batch_size]
-        :type c_rope: cute.Tensor
-        :param page_table: The page table tensor with shape [page_count, batch_size]
-        :type page_table: cute.Tensor
-        :param o: Fixed-Q output with shape
-            [num_head, latent_dim, seq_len_q, batch_size], or compact variable-Q
-            output with shape [num_head, latent_dim, total_q].
-        :type o: cute.Tensor
-        :param lse: Fixed-Q LSE with shape
-            [num_head, seq_len_q, batch_size], or compact variable-Q LSE with
-            shape [num_head, total_q].
-        :type lse: cute.Tensor
-        :param softmax_stats: Optional Helix softmax statistics tensor. Fixed-Q
-            uses [num_head, seq_len_q, batch_size, 2]; compact variable-Q uses
-            [num_head, total_q, 2].
-        :type softmax_stats: cute.Tensor
-        :param workspace: The workspace tensor with 1-d shape prepared for acc_o and acc_lse
-        :type workspace: cute.Tensor
-        :param split_kv: The scalar factor for split KV
-        :type split_kv: cutlass.Int32
-        :param cache_seqs: The cache sequences tensor with shape [batch_size]
-        :type cache_seqs: cute.Tensor
-        :param kv_bounds: Optional int32 per-query local KV bounds for Helix,
-            shaped [batch_size * seq_len_q], or [total_q] for compact Q.
-            Each bound lies in [max(0, K - q_len), K].
-        :type kv_bounds: Optional[cute.Tensor]
-        :param cum_seq_lens_q: Query indptr with shape [batch_size + 1] for
-            compact variable-Q tensors; unused for fixed Q.
-        :type cum_seq_lens_q: cute.Tensor
-        :param block_split_kvs: The block split KV tensor with shape [batch_size]
-        :type block_split_kvs: cute.Tensor
-        :param softmax_scale: The scale factor for softmax
-        :type softmax_scale: cutlass.Float32
-        :param output_scale: The scale factor for the output
-        :type output_scale: cutlass.Float32
-        :param stream: The CUDA stream to execute the kernel on
-        :type stream: cuda.CUstream
-
-        :raises TypeError: If tensor data types don't match or aren't supported
-        """
-
-        # setup static attributes before smem/grid/tma computation
-        self.q_dtype = q_latent.element_type
-        self.k_dtype = kv_pool.element_type
-        self.v_dtype = kv_pool.element_type
-        self.o_dtype = o.element_type
-        if cutlass.const_expr(self.umma_ptx):
-            self._check_umma_ptx()
-
-        # check type consistency
-        if cutlass.const_expr(self.q_dtype != self.k_dtype or self.q_dtype != self.v_dtype):
-            raise TypeError(
-                f"Type mismatch: {self.q_dtype} != {self.k_dtype} or {self.q_dtype} != {self.v_dtype}"
-            )
-        # check leading dimensions of input/output
-        if cutlass.const_expr(q_latent.stride[1] != 1 or q_rope.stride[1] != 1):
-            raise ValueError("q_latent and q_rope must have leading dimension 1")
-        if cutlass.const_expr(kv_pool.stride[1] != 1):
-            raise ValueError("kv_pool must have leading dimension 1")
-        if cutlass.const_expr(o.stride[1] != 1):
-            raise ValueError("o must have leading dimension 1")
-        if cutlass.const_expr(lse.stride[0] != 1):
-            raise ValueError("lse must have leading dimension 0")
-        if cutlass.const_expr(
-            self.emit_softmax_stats and not self.is_var_q and softmax_stats.stride[3] != 1
-        ):
-            raise ValueError("softmax_stats must have leading dimension 3 if not is_var_q")
-        if cutlass.const_expr(
-            self.emit_softmax_stats and self.is_var_q and softmax_stats.stride[2] != 1
-        ):
-            raise ValueError("softmax_stats must have leading dimension 2 if is_var_q")
-
-        def _flatten_compact_q_rows(t):
-            total_tokens = t.shape[2]
-            num_heads = t.shape[0]
-            head_dim = t.shape[1]
-            token_stride = t.stride[2]
-            head_stride = t.stride[0]
-            dim_stride = t.stride[1]
-            return cute.make_tensor(
-                t.iterator,
-                cute.make_layout(
-                    (total_tokens * num_heads, head_dim, 1),
-                    stride=(
-                        head_stride,
-                        dim_stride,
-                        token_stride * total_tokens,
-                    ),
-                ),
-            )
-
-        def _make_compact_unpacked_o(t):
-            total_tokens = t.shape[2]
-            num_heads = t.shape[0]
-            head_dim = t.shape[1]
-            token_stride = t.stride[2]
-            head_stride = t.stride[0]
-            dim_stride = t.stride[1]
-            return cute.make_tensor(
-                t.iterator,
-                cute.make_layout(
-                    (num_heads, head_dim, total_tokens),
-                    stride=(head_stride, dim_stride, token_stride),
-                ),
-            )
-
-        def _flatten_fixed_q_rows(t):
-            return cute.make_tensor(
-                t.iterator,
-                cute.make_layout(
-                    (self.total_q_rows, t.shape[1], t.shape[3]),
-                    stride=(t.stride[0], t.stride[1], t.stride[3]),
-                ),
-            )
-
-        if cutlass.const_expr(self.is_var_q):
-            # Compact variable-Q tensors use one global affine row space:
-            # [H, D, total_q] -> [global_token * H + head, D, 1].
-            q_latent = _flatten_compact_q_rows(q_latent)
-            q_rope = _flatten_compact_q_rows(q_rope)
-            o_unpacked = _make_compact_unpacked_o(o)
-            o = _flatten_compact_q_rows(o)
-        else:
-            o_unpacked = o
-
-        m_tile = self.mma_qk_tiler_mn[0]
-        runtime_batch_size = sel_idx.shape[1]
-        if cutlass.const_expr(self.is_var_q):
-            lse_total_tokens = lse.shape[1]
-            lse_num_heads = lse.shape[0]
-            lse_token_stride = lse.stride[1]
-            lse_head_stride = lse.stride[0]
-            lse_unpacked = cute.make_tensor(
-                lse.iterator,
-                cute.make_layout(
-                    (lse_num_heads, lse_total_tokens),
-                    stride=(lse_head_stride, lse_token_stride),
-                ),
-            )
-            lse = cute.make_tensor(
-                lse.iterator,
-                cute.make_layout(
-                    (lse_total_tokens * lse_num_heads, 1, 1),
-                    stride=(
-                        lse_head_stride,
-                        lse_token_stride * lse_total_tokens,
-                        lse_token_stride * lse_total_tokens,
-                    ),
-                ),
-            )
-            if cutlass.const_expr(self.emit_softmax_stats):
-                stats_total_tokens = softmax_stats.shape[1]
-                stats_num_heads = softmax_stats.shape[0]
-                stats_head_stride = softmax_stats.stride[0]
-                stats_token_stride = softmax_stats.stride[1]
-                stats_value_stride = softmax_stats.stride[2]
-                softmax_stats_unpacked = cute.make_tensor(
-                    softmax_stats.iterator,
-                    cute.make_layout(
-                        (
-                            stats_num_heads,
-                            stats_total_tokens,
-                            softmax_stats.shape[2],
-                        ),
-                        stride=(
-                            stats_head_stride,
-                            stats_token_stride,
-                            stats_value_stride,
-                        ),
-                    ),
-                )
-                softmax_stats = cute.make_tensor(
-                    softmax_stats.iterator,
-                    cute.make_layout(
-                        (
-                            stats_total_tokens * stats_num_heads,
-                            1,
-                            1,
-                            softmax_stats.shape[2],
-                        ),
-                        stride=(
-                            stats_head_stride,
-                            stats_token_stride * stats_total_tokens,
-                            stats_token_stride * stats_total_tokens,
-                            stats_value_stride,
-                        ),
-                    ),
-                )
-
-            runtime_num_q_tiles = cute.ceil_div(o_unpacked.shape[0] * self.seq_len_q, m_tile)
-            acc_o, acc_lse = self.initialize_workspace(
-                cutlass.Int32(m_tile),
-                o.shape[1],
-                runtime_num_q_tiles,
-                runtime_batch_size,
-                split_kv,
-                self.acc_dtype,
-                workspace,
-            )
-        else:
-            # LSE is already [H, S_q, B].
-            lse_unpacked = lse
-            if cutlass.const_expr(self.emit_softmax_stats):
-                softmax_stats_unpacked = softmax_stats
-
-            # Flatten token-major [H, D, S_q, B] query storage while retaining
-            # the fixed-Q batch mode.
-            q_latent = _flatten_fixed_q_rows(q_latent)
-            q_rope = _flatten_fixed_q_rows(q_rope)
-
-            runtime_num_q_tiles = cute.ceil_div(o.shape[0] * o.shape[2], m_tile)
-            o = cute.make_tensor(
-                o.iterator,
-                cute.make_layout(
-                    (m_tile, o.shape[1], runtime_num_q_tiles, o.shape[3]),
-                    stride=(
-                        o.stride[0],
-                        o.stride[1],
-                        o.stride[0] * m_tile,
-                        o.stride[3],
-                    ),
-                ),
-            )
-            lse = cute.make_tensor(
-                lse.iterator,
-                cute.make_layout(
-                    (m_tile, runtime_num_q_tiles, lse.shape[2]),
-                    stride=(
-                        lse.stride[0],
-                        lse.stride[0] * m_tile,
-                        lse.stride[2],
-                    ),
-                ),
-            )
-            if cutlass.const_expr(self.emit_softmax_stats):
-                softmax_stats = cute.make_tensor(
-                    softmax_stats.iterator,
-                    cute.make_layout(
-                        (
-                            m_tile,
-                            runtime_num_q_tiles,
-                            softmax_stats.shape[2],
-                            softmax_stats.shape[3],
-                        ),
-                        stride=(
-                            softmax_stats.stride[0],
-                            softmax_stats.stride[0] * m_tile,
-                            softmax_stats.stride[2],
-                            softmax_stats.stride[3],
-                        ),
-                    ),
-                )
-            acc_o, acc_lse = self.initialize_workspace(
-                o.shape[0],
-                o.shape[1],
-                o.shape[2],
-                o.shape[3],
-                split_kv,
-                self.acc_dtype,
-                workspace,
-            )
-
-        self.q_major_mode = OperandMajorMode.K
-        self.k_major_mode = OperandMajorMode.K
-        self.v_major_mode = OperandMajorMode.MN
-
-        self._setup_attributes()
-
-        cta_group = tcgen05.CtaGroup.TWO
-        # the intermediate tensor p is from smem & k-major
-        p_major_mode = OperandMajorMode.K
-        qk_tiled_mma = sm100_utils.make_trivial_tiled_mma(
-            self.q_dtype,
-            self.q_dtype,
-            self.q_major_mode,
-            self.k_major_mode,
-            self.acc_dtype,
-            cta_group,
-            self.mma_qk_tiler[:2],
-        )
-        pv_tiled_mma = sm100_utils.make_trivial_tiled_mma(
-            self.v_dtype,
-            self.v_dtype,
-            p_major_mode,
-            self.v_major_mode,
-            self.acc_dtype,
-            cta_group,
-            self.mma_pv_tiler[:2],
-        )
-
-        cta_layout_vmnk = cute.tiled_divide(
-            cute.make_layout((2, 1, self.cluster_pairs)),
-            (qk_tiled_mma.thr_id.shape,),
-        )
-
-        self.epi_tile = self.mma_pv_tiler[:2]
-
-        q_latent_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            qk_tiled_mma,
-            self.mma_qk_tiler,
-            self.q_dtype,
-            (self.iterations_qk_latent * self.load_q_stage),
-        )
-        q_latent_smem_layout_staged = cute.logical_divide(
-            q_latent_smem_layout_staged, (None, None, None, self.iterations_qk_latent)
-        )
-        q_rope_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            qk_tiled_mma,
-            self.mma_qk_rope_tiler,
-            self.q_dtype,
-            self.load_q_stage,
-        )
-
-        kc_latent_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            qk_tiled_mma,
-            self.mma_qk_tiler,
-            self.k_dtype,
-            (self.iterations_qk_latent * self.load_k_stage),
-        )
-        kc_page_tile_size = min(
-            self.page_size, qk_tiled_mma.op.shape_mnk[0] // qk_tiled_mma.thr_id.shape
-        )
-        kc_latent_smem_layout_staged = cute.logical_divide(
-            kc_latent_smem_layout_staged, (None, None, None, self.iterations_qk_latent)
-        )
-
-        kc_latent_smem_layout_for_tma = sm100_utils.make_smem_layout(
-            OperandMajorMode.K,
-            (self.mma_qk_tiler[0] // qk_tiled_mma.thr_id.shape, self.mma_qk_tiler[2]),
-            self.k_dtype,
-            (self.iterations_qk_latent * self.load_k_stage),
-        )
-        kc_latent_smem_layout_for_tma = cute.tiled_divide(
-            kc_latent_smem_layout_for_tma, (kc_page_tile_size, self.mma_qk_tiler[2])
-        )
-        kc_latent_smem_layout_for_tma = cute.logical_divide(
-            kc_latent_smem_layout_for_tma, (None, None, None, self.iterations_qk_latent)
-        )
-
-        kc_rope_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            qk_tiled_mma,
-            self.mma_qk_rope_tiler,
-            self.k_dtype,
-            self.load_k_stage,
-        )
-        kc_rope_smem_layout_for_tma = sm100_utils.make_smem_layout(
-            OperandMajorMode.K,
-            (
-                self.mma_qk_rope_tiler[0] // qk_tiled_mma.thr_id.shape,
-                self.mma_qk_rope_tiler[2],
-            ),
-            self.k_dtype,
-            (self.iterations_qk_rope * self.load_k_stage),
-        )
-        kc_rope_smem_layout_for_tma = cute.tiled_divide(
-            kc_rope_smem_layout_for_tma, (kc_page_tile_size, self.mma_qk_rope_tiler[2])
-        )
-
-        p_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            pv_tiled_mma,
-            self.mma_pv_tiler,
-            self.q_dtype,
-            (self.iterations_pv_k * self.p_mma_stage),
-        )
-        p_smem_layout_staged = cute.logical_divide(
-            p_smem_layout_staged, (None, None, None, self.iterations_pv_k)
-        )
-
-        vc_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            pv_tiled_mma,
-            self.mma_pv_tiler,
-            self.v_dtype,
-            (self.iterations_pv_k * self.iterations_pv_n * self.load_v_stage),
-        )
-        vc_smem_layout_staged = cute.logical_divide(
-            cute.logical_divide(
-                vc_smem_layout_staged,
-                (None, None, None, self.iterations_pv_k * self.iterations_pv_n),
-            ),
-            (None, None, None, (self.iterations_pv_n, None)),
-        )
-        vc_page_tile_size = min(self.page_size, self.mma_pv_tiler[2])
-        vc_smem_layout_for_tma = sm100_utils.make_smem_layout(
-            OperandMajorMode.MN,
-            (self.mma_pv_tiler[1] // pv_tiled_mma.thr_id.shape, self.mma_pv_tiler[2]),
-            self.v_dtype,
-            (self.iterations_pv_k * self.iterations_pv_n * self.load_v_stage),
-        )
-        vc_smem_layout_for_tma = cute.tiled_divide(
-            vc_smem_layout_for_tma,
-            (
-                pv_tiled_mma.op.shape_mnk[1] // pv_tiled_mma.thr_id.shape,
-                vc_page_tile_size,
-            ),
-        )
-        vc_smem_layout_for_tma = cute.logical_divide(
-            cute.logical_divide(
-                vc_smem_layout_for_tma,
-                (None, None, None, self.iterations_pv_k * self.iterations_pv_n),
-            ),
-            (None, None, None, (self.iterations_pv_n, None)),
-        )
-        # TMA load for Q latent and rope
-        tma_load_op = cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(cta_group)
-
-        q_smem_layout = cute.select(q_latent_smem_layout_staged, mode=[0, 1, 2])
-
-        tma_atom_q_latent, tma_tensor_q_latent = cute.nvgpu.make_tiled_tma_atom_A(
-            tma_load_op,
-            q_latent,
-            q_smem_layout,
-            self.mma_qk_tiler,
-            qk_tiled_mma,
-            cta_layout_vmnk.shape,
-        )
-        q_rope_smem_layout = cute.select(q_rope_smem_layout_staged, mode=[0, 1, 2])
-        tma_atom_q_rope, tma_tensor_q_rope = cute.nvgpu.make_tiled_tma_atom_A(
-            tma_load_op,
-            q_rope,
-            q_rope_smem_layout,
-            self.mma_qk_rope_tiler,
-            qk_tiled_mma,
-            cta_layout_vmnk.shape,
-        )
-        q_latent_copy_size = (
-            cute.size_in_bytes(self.q_dtype, q_smem_layout)
-            * cute.size(qk_tiled_mma.thr_id.shape)
-            * self.iterations_qk_latent
-        )
-        q_rope_copy_size = (
-            cute.size_in_bytes(self.q_dtype, q_rope_smem_layout)
-            * cute.size(qk_tiled_mma.thr_id.shape)
-            * self.iterations_qk_rope
-        )
-        self.tma_copy_q_bytes = q_latent_copy_size + q_rope_copy_size
-
-        tile_sched_params, grid = self._compute_grid(
-            runtime_batch_size,
-            runtime_num_q_tiles,
-            split_kv,
-            self.cluster_shape_mnk,
-            self.max_active_clusters,
-            self.is_persistent,
-        )
-        if cutlass.const_expr(self.cluster_pairs > 1):
-            # Whole launched clusters (max_active_clusters counts pairs).
-            pairs_x2 = 2 * self.cluster_pairs
-            grid = (grid[0] // pairs_x2 * pairs_x2, grid[1], grid[2])
-
-        @cute.struct
-        class SplitKVKernelSharedStorage:
-            # Pipeline barriers
-            load_q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.load_q_stage * 2]
-            load_k_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.load_k_stage * 2]
-            load_v_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.load_v_stage * 2]
-            # Leader CTA only: the peer CTA's K / V stage copies are complete.
-            load_k_peer_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.load_k_stage]
-            load_v_peer_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.load_v_stage]
-            mma_s_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.mma_s_stage * 2]
-            p_mma_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.p_mma_stage * 2]
-            p_cor_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.p_cor_stage * 2]
-            mma_o_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.mma_o_stage * 2]
-
-            # Smem tensors
-            smem_p: cute.struct.Align[
-                cute.struct.MemRange[self.q_dtype, cute.cosize(p_smem_layout_staged)],
-                1024,
-            ]
-            smem_kc_latent: cute.struct.Align[
-                cute.struct.MemRange[self.k_dtype, cute.cosize(kc_latent_smem_layout_staged)],
-                1024,
-            ]
-
-            smem_kc_rope: cute.struct.Align[
-                cute.struct.MemRange[self.k_dtype, cute.cosize(kc_rope_smem_layout_staged)],
-                1024,
-            ]
-            smem_q_latent: cute.struct.Align[
-                cute.struct.MemRange[self.q_dtype, cute.cosize(q_latent_smem_layout_staged)],
-                1024,
-            ]
-            smem_q_rope: cute.struct.Align[
-                cute.struct.MemRange[self.q_dtype, cute.cosize(q_rope_smem_layout_staged)],
-                1024,
-            ]
-            smem_vc: cute.struct.Align[
-                cute.struct.MemRange[self.v_dtype, cute.cosize(vc_smem_layout_staged)],
-                1024,
-            ]
-            # 2softmax: doubled so both compute groups can write simultaneously.
-            # g0 slots [0, 128); g1 slots [128, 256).
-            softmax_smem_exchange: cute.struct.MemRange[
-                self.acc_dtype, 2 * self.num_compute_warps * self.threads_per_warp
-            ]
-            epilogue_smem_exchange: cute.struct.MemRange[
-                self.acc_dtype, self.num_compute_warps * self.threads_per_warp
-            ]
-
-            # Tmem dealloc cluster barrier
-            tmem_dealloc_mbar_ptr: cutlass.Int64
-
-            # Tmem holding buffer
-            tmem_holding_buf: cutlass.Int32
-
-            # cluster_combine: every CTA of this parity can receive (one arrival per pair), and
-            # the output slices and log-sum-exp received from the pairs.
-            combine_lse_mbar_ptr: cutlass.Int64
-            combine_o_mbar_ptr: cutlass.Int64
-
-        softmax_scale_log2 = softmax_scale * LOG2_E
-
-        if cutlass.const_expr(self.emit_softmax_stats):
-            split_kv_kernel = self.split_kv_kernel(
-                qk_tiled_mma,
-                pv_tiled_mma,
-                tma_atom_q_latent,
-                tma_tensor_q_latent,
-                tma_atom_q_rope,
-                tma_tensor_q_rope,
-                kv_pool,
-                sel_idx,
-                o,
-                (lse, softmax_stats),
-                acc_o,
-                acc_lse,
-                split_kv,
-                cache_seqs,
-                kv_bounds,
-                cum_seq_lens_q,
-                block_split_kvs,
-                softmax_scale_log2,
-                output_scale,
-                q_latent_smem_layout_staged,
-                q_rope_smem_layout_staged,
-                kc_latent_smem_layout_staged,
-                kc_rope_smem_layout_staged,
-                p_smem_layout_staged,
-                vc_smem_layout_staged,
-                kc_latent_smem_layout_for_tma,
-                kc_rope_smem_layout_for_tma,
-                vc_smem_layout_for_tma,
-                cta_layout_vmnk,
-                tile_sched_params,
-                SplitKVKernelSharedStorage,
-            )
-        else:
-            split_kv_kernel = self.split_kv_kernel(
-                qk_tiled_mma,
-                pv_tiled_mma,
-                tma_atom_q_latent,
-                tma_tensor_q_latent,
-                tma_atom_q_rope,
-                tma_tensor_q_rope,
-                kv_pool,
-                sel_idx,
-                o,
-                lse,
-                acc_o,
-                acc_lse,
-                split_kv,
-                cache_seqs,
-                kv_bounds,
-                cum_seq_lens_q,
-                block_split_kvs,
-                softmax_scale_log2,
-                output_scale,
-                q_latent_smem_layout_staged,
-                q_rope_smem_layout_staged,
-                kc_latent_smem_layout_staged,
-                kc_rope_smem_layout_staged,
-                p_smem_layout_staged,
-                vc_smem_layout_staged,
-                kc_latent_smem_layout_for_tma,
-                kc_rope_smem_layout_for_tma,
-                vc_smem_layout_for_tma,
-                cta_layout_vmnk,
-                tile_sched_params,
-                SplitKVKernelSharedStorage,
-            )
-        split_kv_kernel.launch(
-            grid=grid,
-            block=[self.threads_per_cta, 1, 1],
-            cluster=self.launch_cluster_mnk,
-            smem=SplitKVKernelSharedStorage.size_in_bytes(),
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
-        if cutlass.const_expr(acc_o is not None and not self.cluster_combine):
-            if cutlass.const_expr(self.emit_softmax_stats):
-                reduction_kernel = self.reduction_kernel(
-                    o_unpacked,
-                    (lse_unpacked, softmax_stats_unpacked),
-                    acc_o,
-                    acc_lse,
-                    split_kv,
-                    cache_seqs,
-                    kv_bounds,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                )
-            else:
-                reduction_kernel = self.reduction_kernel(
-                    o_unpacked,
-                    lse_unpacked,
-                    acc_o,
-                    acc_lse,
-                    split_kv,
-                    cache_seqs,
-                    kv_bounds,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                )
-            reduction_kernel.launch(
-                grid=(
-                    o_unpacked.shape[0] * self.reducer_d_tiles,
-                    self.seq_len_q,
-                    runtime_batch_size,
-                ),
-                block=[self.threads_per_warp * self.num_compute_warps, 1, 1],
-                smem=self.reducer_max_splits * self.acc_dtype.width // 8,
-                stream=stream,
-                min_blocks_per_mp=1,
-            )
-
-    @cute.jit
-    def make_paged_tiled_tma_atom(
-        self,
-        tma_load_op: cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp,
-        gmem: cute.Tensor,
-        smem_layout: cute.Layout,
-        mma_tiler,
-        tiled_mma: cute.TiledMma,
-        is_k_load: bool,
-    ):
-        ident = cute.make_identity_layout(gmem.shape)
-        g_tile = cute.composition(ident, mma_tiler)
-        cta_mn = mma_tiler[0] // tiled_mma.thr_id.shape
-        cta_v_map = cute.flat_divide(g_tile, (cta_mn,))
-        cta_v_map = cute.select(cta_v_map, mode=[0, 2])
-        page_tile_size = (
-            min(self.page_size, cta_mn) if is_k_load else min(self.page_size, mma_tiler[1])
-        )
-        cta_v_map = cute.zipped_divide(
-            cta_v_map,
-            (page_tile_size, mma_tiler[1]) if is_k_load else (cta_mn, page_tile_size),
-        )
-        cta_v_map = cute.select(cta_v_map, mode=[0])
-        from cutlass._mlir.dialects import cute_nvgpu as _cute_nvgpu_ir
-
-        res = _cute_nvgpu_ir.atom_make_non_exec_tiled_tma_load(
-            gmem.value,
-            smem_layout.value,
-            cta_v_map,
-            tma_load_op._to_ir(),
-            num_multicast=1,
-        )
-        return (
-            cute.CopyAtom(tma_load_op, cpasync.CopyBulkTensorTileG2SNonExecTrait(res[0])),
-            res[1],
-        )
-
-    @cute.kernel
-    def split_kv_kernel(
-        self,
-        tiled_mma_qk: cute.TiledMma,
-        tiled_mma_pv: cute.TiledMma,
-        tma_atom_q_latent: Optional[cute.CopyAtom],
-        mQL: cute.Tensor,
-        tma_atom_q_rope: Optional[cute.CopyAtom],
-        mQR: cute.Tensor,
-        mKV: cute.Tensor,
-        mPT: cute.Tensor,
-        mO: Optional[cute.Tensor],
-        mLSE,
-        mAccO: Optional[cute.Tensor],
-        mAccLSE: Optional[cute.Tensor],
-        split_kv: cutlass.Int32,
-        cache_seqs: cute.Tensor,
-        kv_bounds: Optional[cute.Tensor],
-        cum_seq_lens_q: Optional[cute.Tensor],
-        block_split_kvs: cute.Tensor,
-        softmax_scale_log2: cutlass.Float32,
-        output_scale: cutlass.Float32,
-        q_latent_smem_layout_staged: cute.ComposedLayout,
-        q_rope_smem_layout_staged: cute.ComposedLayout,
-        kc_latent_smem_layout_staged: cute.ComposedLayout,
-        kc_rope_smem_layout_staged: cute.ComposedLayout,
-        p_smem_layout_staged: cute.ComposedLayout,
-        vc_smem_layout_staged: cute.ComposedLayout,
-        kc_latent_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        kc_rope_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        vc_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        cta_layout_vmnk: cute.Layout,
-        tile_sched_params: MLAStaticTileSchedulerParams,
-        SharedStorage: cutlass.Constexpr,
-    ):
-        """The device split_kv kernel implementation of the Multi-Head Latent Attention.
-
-        This kernel coordinates multiple specialized warps to perform different phases of the MLA computation:
-        1. Load warp: Loads Q/C latent/rope data from global memory to shared memory using TMA
-        2. MMA warp: Performs matrix multiplications (Q*K^T and P*V)
-        3. Compute warps: Compute softmax and do rescaling on accumulators, and store the intermediate/final results
-        to global memory
-
-        The kernel produces either intermediate or final results of the MLA computation based on the split_kv parameter.
-        When split_kv is 1, the kernel generates the final results directly. Otherwise, it produces intermediate results
-        that will later be combined by a reduction kernel.
-
-        The kernel implements a complex pipeline with overlapping computation and memory operations,
-        using tensor memory access (TMA) for efficient data loading, warp specialization for different
-        computation phases.
-
-        :param tiled_mma_qk: Tiled MMA for Q*K^T
-        :type tiled_mma_qk: cute.TiledMma
-        :param tiled_mma_pv: Tiled MMA for P*V
-        :type tiled_mma_pv: cute.TiledMma
-        :param tma_atom_q_latent: TMA copy atom for query latent tensor
-        :type tma_atom_q_latent: cute.CopyAtom
-        :param mQL: query latent tensor
-        :type mQL: cute.Tensor
-        :param tma_atom_q_rope: TMA copy atom for query rope tensor
-        :type tma_atom_q_rope: cute.CopyAtom
-        :param mQR: query rope tensor
-        :type mQR: cute.Tensor
-        :param mKV: KV pool ``[rows, latent_dim + rope_dim]`` (row-major)
-        :type mKV: cute.Tensor
-        :param mPT: Page table tensor
-        :type mPT: cute.Tensor
-        :param mO: Output tensor
-        :type mO: cute.Tensor
-        :param mLSE: Log-sum-exp tensor, or the compile-time tuple
-            ``(lse, softmax_stats)`` for the Helix variant.
-        :param mAccO: Intermediate accumulator output tensor
-        :type mAccO: cute.Tensor
-        :param mAccLSE: Intermediate accumulator log-sum-exp tensor
-        :type mAccLSE: cute.Tensor
-        :param split_kv: The split_kv parameter
-        :type split_kv: cutlass.Int32
-        :param cache_seqs: The variable sequence length tensor
-        :type cache_seqs: cute.Tensor
-        :param block_split_kvs: The per-block split_kv values tensor
-        :type block_split_kvs: cute.Tensor
-        :param softmax_scale_log2: The log2 scale factor for softmax
-        :type softmax_scale_log2: cutlass.Float32
-        :param output_scale: The scale factor for the output
-        :type output_scale: cutlass.Float32
-        :param q_latent_smem_layout_staged: Shared memory layout for query tensor
-        :type q_latent_smem_layout_staged: cute.ComposedLayout
-        :param q_rope_smem_layout_staged: Shared memory layout for query rope tensor
-        :type q_rope_smem_layout_staged: cute.ComposedLayout
-        :param kc_latent_smem_layout_staged: Shared memory layout for key tensor
-        :type kc_latent_smem_layout_staged: cute.ComposedLayout
-        :param kc_rope_smem_layout_staged: Shared memory layout for key rope tensor
-        :type kc_rope_smem_layout_staged: cute.ComposedLayout
-        :param p_smem_layout_staged: Shared memory layout for probability matrix
-        :type p_smem_layout_staged: cute.ComposedLayout
-        :param vc_smem_layout_staged: Shared memory layout for value tensor
-        :type vc_smem_layout_staged: cute.ComposedLayout
-        :param cta_layout_vmnk: Layout for compute threads
-        :type cta_layout_vmnk: cute.Layout
-        :param tile_sched_params: Scheduling parameters for work distribution
-        :type tile_sched_params: MLAStaticTileSchedulerParams
-        :param SharedStorage: Shared storage for the kernel
-        :type SharedStorage: cutlass.Constexpr
-        """
-
-        mSoftmaxStats = None
-        if cutlass.const_expr(self.emit_softmax_stats):
-            mLSE, mSoftmaxStats = mLSE
-
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        mma_tile_coord_v = bidx % cute.size(tiled_mma_qk.thr_id.shape)
-        is_leader_cta = mma_tile_coord_v == 0
-
-        # Prefetch tma descriptor
-        if warp_idx == self.mma_qk_warp_id:
-            cpasync.prefetch_descriptor(tma_atom_q_latent)
-            cpasync.prefetch_descriptor(tma_atom_q_rope)
-
-        # Alloc
-        smem = utils.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
-
-        # Tensor memory dealloc barrier init.
-        # TMEM lifetime is owned by mma_pv warp (W11) - the LAST TMEM user.
-        # W8 (mma_qk) finishes earlier via mma_s pipeline back-pressure, but W11
-        # keeps reading P / writing O until its mma_o.producer_tail. Putting
-        # allocate + free on W11 avoids the race where W8 frees TMEM while
-        # W11 still has in-flight mma_pv.
-        tmem = utils.TmemAllocator(
-            storage.tmem_holding_buf,
-            barrier_for_retrieve=self.tmem_ptr_sync_bar,
-            allocator_warp_id=self.mma_pv_warp_id,
-            is_two_cta=self.use_2cta_instrs,
-            two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar_ptr,
-        )
-
-        load_q_pipeline = self.make_and_init_load_qkv_pipeline(
-            storage.load_q_mbar_ptr.data_ptr(),
-            cta_layout_vmnk,
-            self.load_q_stage,
-            self.tma_copy_q_bytes,
-        )
-        load_k_pipeline = self.make_and_init_cp_async_umma_pipeline(
-            storage.load_k_mbar_ptr.data_ptr(), cta_layout_vmnk, self.load_k_stage
-        )
-        load_v_pipeline = self.make_and_init_v_from_k_pipeline(
-            storage.load_v_mbar_ptr.data_ptr(), cta_layout_vmnk, self.load_v_stage
-        )
-        peer_group = (
-            pipeline.PipelineOp.AsyncThread,
-            pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-        )
-        load_k_peer = pipeline.MbarrierArray(
-            storage.load_k_peer_mbar_ptr.data_ptr(), self.load_k_stage, peer_group
-        )
-        load_v_peer = pipeline.MbarrierArray(
-            storage.load_v_peer_mbar_ptr.data_ptr(), self.load_v_stage, peer_group
-        )
-        kv_base = mKV.iterator.toint()
-        mma_s_pipeline = self.make_and_init_mma_s_pipeline(
-            storage.mma_s_mbar_ptr.data_ptr(), cta_layout_vmnk
-        )
-        p_mma_pipeline = self.make_and_init_p_mma_pipeline(
-            storage.p_mma_mbar_ptr.data_ptr(), cta_layout_vmnk
-        )
-        p_cor_pipeline = self.make_and_init_p_cor_pipeline(storage.p_cor_mbar_ptr.data_ptr())
-        mma_o_pipeline = self.make_and_init_mma_o_pipeline(
-            storage.mma_o_mbar_ptr.data_ptr(), cta_layout_vmnk
-        )
-
-        if cutlass.const_expr(self.cluster_combine):
-            # One phase each: every CTA of this parity can receive (one arrival per pair), and
-            # the other pairs' output slices (bf16, 64 heads x 512 / pairs dims each) and
-            # log-sum-exp (64 floats each), which may land before the expect_tx.
-            if warp_idx == self.mma_qk_warp_id:
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_init(storage.combine_lse_mbar_ptr, self.cluster_pairs)
-                    cute.arch.mbarrier_init(storage.combine_o_mbar_ptr, 1)
-                    cute.arch.mbarrier_arrive_and_expect_tx(
-                        storage.combine_o_mbar_ptr,
-                        (self.cluster_pairs - 1)
-                        * (64 * self.latent_dim * 2 // self.cluster_pairs + 64 * 4),
-                    )
-            cute.arch.mbarrier_init_fence()
-
-        # Cluster arrive after barrier init
-        pipeline_init_arrive(cluster_shape_mn=self.launch_cluster_mnk, is_relaxed=True)
-
-        # Generate smem tensor Q/KC/VC/exchange
-        # (MMA, MMA_H, MMA_R, PIPE)
-        sQ = storage.smem_q_latent.get_tensor(
-            q_latent_smem_layout_staged.outer, swizzle=q_latent_smem_layout_staged.inner
-        )
-        sQ_rope = storage.smem_q_rope.get_tensor(
-            q_rope_smem_layout_staged.outer, swizzle=q_rope_smem_layout_staged.inner
-        )
-        # (MMA, MMA_K, MMA_R, PIPE)
-        sKC = storage.smem_kc_latent.get_tensor(
-            kc_latent_smem_layout_staged.outer,
-            swizzle=kc_latent_smem_layout_staged.inner,
-        )
-        sKC_rope = storage.smem_kc_rope.get_tensor(
-            kc_rope_smem_layout_staged.outer, swizzle=kc_rope_smem_layout_staged.inner
-        )
-        # (MMA, MMA_D, MMA_K, PIPE)
-        sVC = storage.smem_vc.get_tensor(
-            vc_smem_layout_staged.outer, swizzle=vc_smem_layout_staged.inner
-        )
-        # (MMA, MMA_H, MMA_K)
-        sP = storage.smem_p.get_tensor(
-            p_smem_layout_staged.outer, swizzle=p_smem_layout_staged.inner
-        )
-        # (compute_threads,) - doubled for 2softmax (both groups exchange concurrently).
-        softmax_smem_exchange = storage.softmax_smem_exchange.get_tensor(
-            cute.make_layout(2 * self.num_compute_warps * self.threads_per_warp)
-        )
-        epilogue_smem_exchange = storage.epilogue_smem_exchange.get_tensor(
-            cute.make_layout(self.num_compute_warps * self.threads_per_warp)
-        )
-
-        #
-        # Cluster wait before tensor memory alloc
-        #
-        pipeline_init_wait(cluster_shape_mn=self.launch_cluster_mnk)
-
-        # ///////////////////////////////////////////////////////////////////////////////
-        #  Load warps, including page table and data tensors
-        # ///////////////////////////////////////////////////////////////////////////////
-        # Note: warp 11 (formerly empty filler) is now mma_pv_warp_id - handled below.
-
-        if warp_idx == self.load_tma_k_warp_id:
-            cute.arch.setmaxregister_decrease(self.other_reg_num)
-            load_q_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.load_q_stage
-            )
-            load_k_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.load_k_stage
-            )
-            tile_sched = self._create_tile_scheduler(
-                tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
-            )
-            work_tile = tile_sched.initial_work_tile_info()
-            while work_tile.is_valid_tile:
-                blk_coord = work_tile.tile_idx
-                (
-                    k_index,
-                    k_tile_count,
-                    local_split_kv,
-                    q_begin,
-                    _,
-                    _,
-                ) = self.get_k_tile_count(
-                    split_kv,
-                    cache_seqs,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                    blk_coord,
-                )
-                if k_tile_count > 0:
-                    # Construct fixed common/tma_qk/tma_pv params for load_tma
-                    tma_common_params = SimpleNamespace(
-                        blk_coord=blk_coord,
-                        local_split_kv=local_split_kv,
-                        q_begin=q_begin,
-                        load_q_pipeline=load_q_pipeline,
-                        load_k_pipeline=load_k_pipeline,
-                        load_v_pipeline=load_v_pipeline,
-                        mPT=mPT,
-                    )
-                    tma_qk_params = SimpleNamespace(
-                        tiled_mma_qk=tiled_mma_qk,
-                        tma_atom_q_latent=tma_atom_q_latent,
-                        tma_atom_q_rope=tma_atom_q_rope,
-                        mQL=mQL,
-                        mQR=mQR,
-                        sQ=sQ,
-                        sQ_rope=sQ_rope,
-                        kv_base=kv_base,
-                        sKC_addr=cutlass.Int32(storage.smem_kc_latent.data_ptr().toint()),
-                        sKR_addr=cutlass.Int32(storage.smem_kc_rope.data_ptr().toint()),
-                    )
-                    # Load tma
-                    load_q_producer_state, load_k_producer_state = self.load_tma_qk(
-                        tma_common_params,
-                        tma_qk_params,
-                        k_index,
-                        k_tile_count,
-                        load_q_producer_state,
-                        load_k_producer_state,
-                    )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
-
-            load_q_pipeline.producer_tail(load_q_producer_state)
-            load_k_pipeline.producer_tail(load_k_producer_state)
-
-        if warp_idx == self.load_tma_v_warp_id:
-            cute.arch.setmaxregister_decrease(self.other_reg_num)
-            load_v_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.load_v_stage
-            )
-            k_full_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.load_k_stage
-            )
-            v_full_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.load_v_stage
-            )
-            tile_sched = self._create_tile_scheduler(
-                tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
-            )
-            work_tile = tile_sched.initial_work_tile_info()
-            while work_tile.is_valid_tile:
-                blk_coord = work_tile.tile_idx
-                (
-                    k_index,
-                    k_tile_count,
-                    local_split_kv,
-                    _,
-                    _,
-                    _,
-                ) = self.get_k_tile_count(
-                    split_kv,
-                    cache_seqs,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                    blk_coord,
-                )
-                if k_tile_count > 0:
-                    # Construct fixed common/tma_qk/tma_pv params for load_tma
-                    tma_common_params = SimpleNamespace(
-                        blk_coord=blk_coord,
-                        local_split_kv=local_split_kv,
-                        load_k_pipeline=load_k_pipeline,
-                        load_v_pipeline=load_v_pipeline,
-                    )
-                    tma_pv_params = SimpleNamespace(
-                        sKC_addr=cutlass.Int32(storage.smem_kc_latent.data_ptr().toint()),
-                        sVC_addr=cutlass.Int32(storage.smem_vc.data_ptr().toint()),
-                    )
-                    load_v_producer_state, k_full_state, v_full_state = self.load_tma_v(
-                        tma_common_params,
-                        tma_pv_params,
-                        k_tile_count,
-                        load_v_producer_state,
-                        k_full_state,
-                        v_full_state,
-                    )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
-            load_v_pipeline.producer_tail(load_v_producer_state)
-
-        # ///////////////////////////////////////////////////////////////////////////////
-        #  MMA-QK warp (W8): issues all mma_qk, produces S via mma_s pipeline.
-        #  Does NOT allocate or free TMEM (W11 owns TMEM lifetime).
-        # ///////////////////////////////////////////////////////////////////////////////
-        if warp_idx == self.mma_qk_warp_id:
-            cute.arch.setmaxregister_decrease(self.other_reg_num)
-            # TMEM allocation done by W11; W8 just waits and retrieves the ptr.
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-
-            load_q_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.load_q_stage
-            )
-            load_k_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.load_k_stage
-            )
-            mma_s_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.mma_s_stage
-            )
-            tile_sched = self._create_tile_scheduler(
-                tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
-            )
-            work_tile = tile_sched.initial_work_tile_info()
-            while work_tile.is_valid_tile:
-                blk_coord = work_tile.tile_idx
-                (
-                    k_index,
-                    k_tile_count,
-                    local_split_kv,
-                    _,
-                    _,
-                    _,
-                ) = self.get_k_tile_count(
-                    split_kv,
-                    cache_seqs,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                    blk_coord,
-                )
-                if k_tile_count > 0:
-                    mma_common_params = SimpleNamespace(
-                        blk_coord=blk_coord,
-                        local_split_kv=local_split_kv,
-                        load_q_pipeline=load_q_pipeline,
-                        load_k_pipeline=load_k_pipeline,
-                        load_k_peer=load_k_peer,
-                        tmem_ptr=tmem_ptr,
-                        is_leader_cta=is_leader_cta,
-                        L=self.latent_dim,
-                    )
-                    mma_qk_params = SimpleNamespace(
-                        mma_s_pipeline=mma_s_pipeline,
-                        sQ=sQ,
-                        sQ_rope=sQ_rope,
-                        sKC=sKC,
-                        sKC_rope=sKC_rope,
-                    )
-                    (
-                        tiled_mma_qk,
-                        load_q_consumer_state,
-                        load_k_consumer_state,
-                        mma_s_producer_state,
-                    ) = self.mma(
-                        mma_common_params,
-                        mma_qk_params,
-                        k_tile_count,
-                        tiled_mma_qk,
-                        load_q_consumer_state,
-                        load_k_consumer_state,
-                        mma_s_producer_state,
-                    )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
-
-            mma_s_pipeline.producer_tail(mma_s_producer_state)
-            # TMEM relinquish/free done by W11 (mma_pv warp, allocator).
-
-        # ///////////////////////////////////////////////////////////////////////////////
-        #  MMA-PV warp (W11): owns TMEM lifetime. Issues all mma_pv.
-        # ///////////////////////////////////////////////////////////////////////////////
-        if warp_idx == self.mma_pv_warp_id:
-            cute.arch.setmaxregister_decrease(self.other_reg_num)
-            # W11 (mma_pv) owns TMEM lifetime: allocate here, free after the loop.
-            tmem.allocate(cute.arch.get_max_tmem_alloc_cols("sm_100"))
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-
-            load_v_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.load_v_stage
-            )
-            p_mma_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.p_mma_stage
-            )
-            mma_o_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.mma_o_stage
-            )
-            tile_sched = self._create_tile_scheduler(
-                tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
-            )
-            work_tile = tile_sched.initial_work_tile_info()
-            while work_tile.is_valid_tile:
-                blk_coord = work_tile.tile_idx
-                (
-                    k_index,
-                    k_tile_count,
-                    local_split_kv,
-                    _,
-                    _,
-                    _,
-                ) = self.get_k_tile_count(
-                    split_kv,
-                    cache_seqs,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                    blk_coord,
-                )
-                if k_tile_count > 0:
-                    mma_pv_common_params = SimpleNamespace(
-                        blk_coord=blk_coord,
-                        local_split_kv=local_split_kv,
-                        load_v_pipeline=load_v_pipeline,
-                        load_v_peer=load_v_peer,
-                        tmem_ptr=tmem_ptr,
-                        is_leader_cta=is_leader_cta,
-                        L=self.latent_dim,
-                    )
-                    mma_pv_only_params = SimpleNamespace(
-                        p_mma_pipeline=p_mma_pipeline,
-                        mma_o_pipeline=mma_o_pipeline,
-                        sP=sP,
-                        sVC=sVC,
-                    )
-                    (
-                        tiled_mma_pv,
-                        load_v_consumer_state,
-                        p_mma_consumer_state,
-                        mma_o_producer_state,
-                    ) = self.mma_pv_warp_body(
-                        mma_pv_common_params,
-                        mma_pv_only_params,
-                        k_tile_count,
-                        tiled_mma_pv,
-                        load_v_consumer_state,
-                        p_mma_consumer_state,
-                        mma_o_producer_state,
-                    )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
-
-            mma_o_pipeline.producer_tail(mma_o_producer_state)
-            # W11 is the allocator; safe to free now that all mma_pv has retired.
-            tmem.relinquish_alloc_permit()
-            tmem.free(tmem_ptr)
-
-        # ///////////////////////////////////////////////////////////////////////////////
-        #  Compute warp
-        # ///////////////////////////////////////////////////////////////////////////////
-        if warp_idx >= self.compute_warp_ids[0] and warp_idx <= self.compute_warp_ids[-1]:
-            cute.arch.setmaxregister_increase(self.softmax_reg_num)
-            mma_s_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.mma_s_stage
-            )
-            p_mma_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.p_mma_stage
-            )
-            p_cor_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.p_cor_stage
-            )
-            mma_o_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.mma_o_stage
-            )
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-
-            tile_sched = self._create_tile_scheduler(
-                tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
-            )
-            work_tile = tile_sched.initial_work_tile_info()
-            while work_tile.is_valid_tile:
-                blk_coord = work_tile.tile_idx
-                (
-                    k_index,
-                    k_tile_count,
-                    local_split_kv,
-                    q_begin,
-                    q_len,
-                    _,
-                ) = self.get_k_tile_count(
-                    split_kv,
-                    cache_seqs,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                    blk_coord,
-                )
-                if k_tile_count > 0:
-                    compute_common_params = SimpleNamespace(
-                        blk_coord=blk_coord,
-                        split_kv=split_kv,
-                        local_split_kv=local_split_kv,
-                        smem_exchange=softmax_smem_exchange,
-                        mAccO=mAccO,
-                        mO=mO,
-                        K=cache_seqs[blk_coord[2]],
-                        kv_bounds=kv_bounds,
-                        q_begin=q_begin,
-                        q_len=q_len,
-                        L=self.latent_dim,
-                        tmem_ptr=tmem_ptr,
-                        tidx=tidx,
-                        p_cor_pipeline=p_cor_pipeline,
-                    )
-                    compute_softmax_params = SimpleNamespace(
-                        tiled_mma_qk=tiled_mma_qk,
-                        sP=sP,
-                        mma_s_pipeline=mma_s_pipeline,
-                        p_mma_pipeline=p_mma_pipeline,
-                        softmax_scale_log2=softmax_scale_log2,
-                    )
-                    mma_s_consumer_state, p_mma_producer_state, p_cor_producer_state = self.compute(
-                        compute_common_params,
-                        compute_softmax_params,
-                        k_index=k_index,
-                        k_tile_count=k_tile_count,
-                        mma_s_consumer_state=mma_s_consumer_state,
-                        p_mma_producer_state=p_mma_producer_state,
-                        p_cor_producer_state=p_cor_producer_state,
-                        is_second_compute_warp=False,
-                    )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
-
-        # ///////////////////////////////////////////////////////////////////////////////
-        #  Compute warp - second group (g1, warps 12-15, odd k-tiles).
-        #  2softmax Strategy A: alternates k-tiles with g0; cross-group merges
-        #  inside softmax() via softmax_exchange_sync_bar.
-        # ///////////////////////////////////////////////////////////////////////////////
-        if (
-            warp_idx >= self.second_compute_warp_ids[0]
-            and warp_idx <= self.second_compute_warp_ids[-1]
-        ):
-            cute.arch.setmaxregister_increase(self.softmax_reg_num)
-            mma_s_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.mma_s_stage
-            )
-            p_mma_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.p_mma_stage
-            )
-            p_cor_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.p_cor_stage
-            )
-            mma_o_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.mma_o_stage
-            )
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-
-            tile_sched = self._create_tile_scheduler(
-                tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
-            )
-            work_tile = tile_sched.initial_work_tile_info()
-            mma_s_consumer_state.advance()
-            p_mma_producer_state.advance()
-            p_cor_producer_state.advance()
-            # Each nonempty compute() call initializes g1's peer metadata and
-            # pre-arrives softmax_order_bar_0 for that logical work item. This
-            # lets g0's first wait complete without a first-tile special case.
-            while work_tile.is_valid_tile:
-                blk_coord = work_tile.tile_idx
-                (
-                    k_index,
-                    k_tile_count,
-                    local_split_kv,
-                    q_begin,
-                    q_len,
-                    _,
-                ) = self.get_k_tile_count(
-                    split_kv,
-                    cache_seqs,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                    blk_coord,
-                )
-                if k_tile_count > 0:
-                    compute_common_params = SimpleNamespace(
-                        blk_coord=blk_coord,
-                        split_kv=split_kv,
-                        local_split_kv=local_split_kv,
-                        smem_exchange=softmax_smem_exchange,
-                        mAccO=mAccO,
-                        mO=mO,
-                        K=cache_seqs[blk_coord[2]],
-                        kv_bounds=kv_bounds,
-                        q_begin=q_begin,
-                        q_len=q_len,
-                        L=self.latent_dim,
-                        tmem_ptr=tmem_ptr,
-                        tidx=tidx,
-                        p_cor_pipeline=p_cor_pipeline,
-                    )
-                    compute_softmax_params = SimpleNamespace(
-                        tiled_mma_qk=tiled_mma_qk,
-                        sP=sP,
-                        mma_s_pipeline=mma_s_pipeline,
-                        p_mma_pipeline=p_mma_pipeline,
-                        softmax_scale_log2=softmax_scale_log2,
-                    )
-                    mma_s_consumer_state, p_mma_producer_state, p_cor_producer_state = self.compute(
-                        compute_common_params,
-                        compute_softmax_params,
-                        k_index=k_index,
-                        k_tile_count=k_tile_count,
-                        mma_s_consumer_state=mma_s_consumer_state,
-                        p_mma_producer_state=p_mma_producer_state,
-                        p_cor_producer_state=p_cor_producer_state,
-                        is_second_compute_warp=True,
-                    )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
-            # Neither compute group calls p_cor_pipeline.producer_tail().
-
-        # ///////////////////////////////////////////////////////////////////////////////
-        #  Correction warp
-        # ///////////////////////////////////////////////////////////////////////////////
-        if warp_idx >= self.correction_warp_ids[0] and warp_idx <= self.correction_warp_ids[-1]:
-            cute.arch.setmaxregister_increase(self.correction_reg_num)
-            p_cor_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.p_cor_stage
-            )
-            mma_o_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.mma_o_stage
-            )
-            # sync with mma warp before retrieving tmem ptr
-            tmem.wait_for_alloc()
-
-            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-            combine = None
-            if cutlass.const_expr(self.cluster_combine):
-                combine = SimpleNamespace(
-                    lse_bar=storage.combine_lse_mbar_ptr,
-                    o_bar=storage.combine_o_mbar_ptr,
-                    rcv=cute.recast_ptr(storage.smem_kc_latent.data_ptr(), dtype=cutlass.BFloat16),
-                )
-
-            tile_sched = self._create_tile_scheduler(
-                tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
-            )
-            work_tile = tile_sched.initial_work_tile_info()
-            while work_tile.is_valid_tile:
-                blk_coord = work_tile.tile_idx
-                (
-                    k_index,
-                    k_tile_count,
-                    local_split_kv,
-                    q_begin,
-                    q_len,
-                    valid_q_rows,
-                ) = self.get_k_tile_count(
-                    split_kv,
-                    cache_seqs,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                    blk_coord,
-                )
-                if k_tile_count > 0:
-                    compute_common_params = SimpleNamespace(
-                        blk_coord=blk_coord,
-                        split_kv=split_kv,
-                        local_split_kv=local_split_kv,
-                        k_index=k_index,
-                        smem_exchange=epilogue_smem_exchange,
-                        mAccO=mAccO,
-                        mO=mO,
-                        K=cache_seqs[blk_coord[2]],
-                        kv_bounds=kv_bounds,
-                        q_begin=q_begin,
-                        q_len=q_len,
-                        L=self.latent_dim,
-                        H=valid_q_rows,
-                        tmem_ptr=tmem_ptr,
-                        tidx=tidx,
-                        tiled_mma_pv=tiled_mma_pv,
-                        p_cor_pipeline=p_cor_pipeline,
-                        mma_o_pipeline=mma_o_pipeline,
-                        combine=combine,
-                    )
-                    if cutlass.const_expr(self.emit_softmax_stats):
-                        compute_epilogue_params = SimpleNamespace(
-                            output_scale=output_scale,
-                            softmax_scale_log2=softmax_scale_log2,
-                            mAccLSE=mAccLSE,
-                            mLSE=mLSE,
-                            mSoftmaxStats=mSoftmaxStats,
-                        )
-                    else:
-                        compute_epilogue_params = SimpleNamespace(
-                            output_scale=output_scale,
-                            softmax_scale_log2=softmax_scale_log2,
-                            mAccLSE=mAccLSE,
-                            mLSE=mLSE,
-                        )
-                    p_cor_consumer_state, mma_o_consumer_state = self.correction(
-                        compute_common_params,
-                        compute_epilogue_params,
-                        k_tile_count=k_tile_count,
-                        p_cor_consumer_state=p_cor_consumer_state,
-                        mma_o_consumer_state=mma_o_consumer_state,
-                    )
-                if cutlass.const_expr(self.cluster_combine):
-                    if k_tile_count == 0:
-                        # A split without keys still takes part: log-sum-exp -inf, zero slices.
-                        empty_params = SimpleNamespace(
-                            blk_coord=blk_coord,
-                            smem_exchange=epilogue_smem_exchange,
-                            mAccO=None,
-                            mO=mO,
-                            L=self.latent_dim,
-                            H=valid_q_rows,
-                            tmem_ptr=tmem_ptr,
-                            tidx=tidx,
-                            tiled_mma_pv=tiled_mma_pv,
-                            mma_o_pipeline=mma_o_pipeline,
-                            combine=combine,
-                        )
-                        # Without tiles the MMA-O pipeline state is not advanced.
-                        self.epilogue_combine(
-                            empty_params,
-                            SimpleNamespace(output_scale=output_scale, softmax_scale_log2=0.0),
-                            mma_o_consumer_state,
-                            cutlass.Float32(1.0),
-                            cutlass.Float32(0.0),
-                            False,
-                        )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
-        return
 
     @cute.kernel
     def reduction_kernel(
@@ -2271,30 +743,6 @@ class FloodgateSparseMlaDecodeFP8:
             valid_rows = self.tail_q_rows
         return valid_rows
 
-    @staticmethod
-    def get_split_kv(B: int, S: int, K: int, mma_qk_tiler_mn: tuple, max_active_blocks: int) -> int:
-        """Get the proper split_kv value for the MLA kernel based on parameters.
-
-        :param B: Batch size
-        :type B: int
-        :param S: Sequence length
-        :type S: int
-        :param K: Sequence length
-        :type K: int
-        :param mma_qk_tiler_mn: MLA tiling parameters
-        :type mma_qk_tiler_mn: tuple
-        :param max_active_blocks: Maximum number of active blocks
-        :type max_active_blocks: int
-        :return: Split_kv value
-        :rtype: int
-        """
-        max_splits = ceil_div(K, mma_qk_tiler_mn[1])
-        blocks_per_batch = max(1, max_active_blocks // B // (S * 2))
-        split_heur = min(max_splits, blocks_per_batch)
-        k_waves = ceil_div(max_splits, split_heur)
-        split_wave_aware = ceil_div(max_splits, k_waves)
-        max_split_kv = 32
-        return min(split_wave_aware, max_split_kv)
 
     @staticmethod
     def get_split_kv_simplified(B: int, S: int, max_active_blocks: int) -> int:
@@ -2488,9 +936,9 @@ class FloodgateSparseMlaDecodeFP8:
         kt0 = k_tile_count
         while k_tile_count > 0:
             load_k_pipeline.sync_object_full.wait(k_full_state.index, k_full_state.phase)
-            self._tile_stamp(common_params, kt0 - k_tile_count, 18)
+            pass
             load_v_pipeline.producer_acquire(load_v_producer_state)
-            self._tile_stamp(common_params, kt0 - k_tile_count, 19)
+            pass
             # arrive_and_expect_tx for the four incoming blocks (elects its own thread).
             load_v_pipeline.producer_commit(load_v_producer_state)
             with cute.arch.elect_one():
@@ -2517,7 +965,7 @@ class FloodgateSparseMlaDecodeFP8:
                         peer_mbar,
                     )
             load_v_pipeline.sync_object_full.wait(v_full_state.index, v_full_state.phase)
-            self._tile_stamp(common_params, kt0 - k_tile_count, 20)
+            pass
             with cute.arch.elect_one():
                 k_empty = load_k_pipeline.sync_object_empty.get_barrier(k_full_state.index)
                 cute.arch.mbarrier_arrive(k_empty)
@@ -2591,7 +1039,7 @@ class FloodgateSparseMlaDecodeFP8:
                 self._issue_q(common_params, qk_params, k_index, load_q_producer_state)
         load_k_pipeline = common_params.load_k_pipeline
         load_k_pipeline.producer_acquire(load_k_producer_state)
-        self._tile_stamp(common_params, k_index, 16)
+        pass
         for half in halves:
             self.copy_k_rows(
                 qk_params.kv_base,
@@ -2602,7 +1050,7 @@ class FloodgateSparseMlaDecodeFP8:
                 half,
             )
         load_k_pipeline.producer_commit(load_k_producer_state)
-        self._tile_stamp(common_params, k_index, 17)
+        pass
         load_k_producer_state.advance()
         if load_q:
             if not q_first:
@@ -2623,7 +1071,7 @@ class FloodgateSparseMlaDecodeFP8:
         load_q_pipeline = common_params.load_q_pipeline
         tma_bar_ptr = load_q_pipeline.producer_get_barrier(load_q_producer_state)
         load_q_pipeline.producer_acquire(load_q_producer_state)
-        self._tile_stamp(common_params, k_index, 21)
+        pass
         self.issue_q_tma_load(
             qk_params.tma_atom_q_latent,
             qk_params.tQLgQL,
@@ -2713,28 +1161,8 @@ class FloodgateSparseMlaDecodeFP8:
                 keep = ((w >> (c % 32)) & 1) != 0
                 tTR_rAcc[i] = tTR_rAcc[i] if keep & (list_bound > c) else self.acc_dtype(-1.0e6)
 
-    # The extension events' block (``trace_tiles_ext``), in words from ``tile_trace``.
     TILE_TRACE_EXT_WORDS = (14592 - 3000) * 8
 
-    @cute.jit
-    def _tile_stamp(self, common_params: SimpleNamespace, tile, ev: int, lead=True, ext=False):
-        """With ``trace_tiles``: the SM clock at event ``ev`` (< 32) of tile ``tile`` of CTA
-        ``trace_cta``'s work units (``common_params.tile_base`` tiles before this unit), in word
-        ``t * 32 + ev`` (``t < 64``) of ``common_params.tile_trace`` (lane 0 of the calling
-        warp, where ``lead``). ``ext``: an extension event (``trace_tiles_ext``), in the second
-        block: 0 / 1 K loader before its K stage acquire / copies start, 2 softmax before the
-        order barrier, 3 / 4 before / after its P stage acquire, 5 V warp before the stage's QK
-        wait, 6 correction warp before the tile's factor, 7 / 8 before O half 0 / 1's wait, 9 QK
-        warp before its S stage acquire, 10 PV warp before its P wait."""
-        if cutlass.const_expr(self.trace_tiles and (not ext or self.trace_tiles_ext)):
-            t = common_params.tile_base + tile
-            if cute.arch.block_idx()[0] == self.trace_cta and cute.arch.lane_idx() == 0 and t < 64:
-                if lead:
-                    base = self.TILE_TRACE_EXT_WORDS if ext else 0
-                    st_global_u32(
-                        common_params.tile_trace + cutlass.Int64(base + t * 32 + ev) * 4,
-                        clock_lo(),
-                    )
 
     @cute.jit
     def mma(
@@ -2780,7 +1208,7 @@ class FloodgateSparseMlaDecodeFP8:
             load_q_release_state = load_q_consumer_state.clone()
 
             load_q_pipeline.consumer_wait(load_q_consumer_state)
-            self._tile_stamp(common_params, 0, 22)
+            pass
             load_q_consumer_state.advance()
             kt0 = k_tile_count
             while k_tile_count > 0:
@@ -3042,20 +1470,20 @@ class FloodgateSparseMlaDecodeFP8:
         """
         tStS = qk_params.tStS_staged[None, None, None, mma_s_producer_state.index]
 
-        self._tile_stamp(common_params, tile, 9, ext=True)
+        pass
         qk_params.mma_s_pipeline.producer_acquire(mma_s_producer_state)
-        self._tile_stamp(common_params, tile, 29)
+        pass
         tiled_mma_qk.set(tcgen05.Field.ACCUMULATE, False)
         load_q_pipeline = common_params.load_q_pipeline
         load_k_pipeline = common_params.load_k_pipeline
         if cutlass.const_expr(wait_q):
             load_q_pipeline.consumer_wait(load_q_consumer_state)
         load_k_pipeline.consumer_wait(load_k_consumer_state)
-        self._tile_stamp(common_params, tile, 30)
+        pass
         common_params.load_k_peer.wait(load_k_consumer_state.index, load_k_consumer_state.phase)
         # The stages were written by cp.async (generic proxy) and are read by UMMA (async proxy).
         cute.arch.fence_view_async_shared()
-        self._tile_stamp(common_params, tile, 0)
+        pass
         if cutlass.const_expr(self.umma_ptx):
             self._mma_qk_ptx(
                 qk_params, tStS, load_k_consumer_state.index, self._rope_key(load_k_consumer_state)
@@ -3090,7 +1518,7 @@ class FloodgateSparseMlaDecodeFP8:
             load_q_consumer_state.advance()
 
         qk_params.mma_s_pipeline.producer_commit(mma_s_producer_state)
-        self._tile_stamp(common_params, tile, 1)
+        pass
         mma_s_producer_state.advance()
         return (
             tiled_mma_qk,
@@ -3147,9 +1575,9 @@ class FloodgateSparseMlaDecodeFP8:
         :rtype: tuple[cute.TiledMma, pipeline.PipelineState, pipeline.PipelineState, pipeline.PipelineState]
         """
 
-        self._tile_stamp(common_params, tile, 10, ext=True)
+        pass
         pv_params.p_mma_pipeline.consumer_wait(p_mma_consumer_state)
-        self._tile_stamp(common_params, tile, 2)
+        pass
         load_v_pipeline = common_params.load_v_pipeline
         accumulate_flag = tiled_mma_pv.get(tcgen05.Field.ACCUMULATE)
         mma_o_pipeline = pv_params.mma_o_pipeline
@@ -3159,11 +1587,11 @@ class FloodgateSparseMlaDecodeFP8:
         if cutlass.const_expr(self.v_gather or self.kv_inplace):
             # Written by cp.async (generic proxy), read by UMMA (async proxy).
             cute.arch.fence_view_async_shared()
-        self._tile_stamp(common_params, tile, 3)
+        pass
         vc_stage = load_v_consumer_state.index
         for acc_stage in cutlass.range_constexpr(self.iterations_pv_n):
             mma_o_pipeline.producer_acquire(mma_o_producer_state)
-            self._tile_stamp(common_params, tile, 4 + acc_stage)
+            pass
             if cutlass.const_expr(self.umma_ptx):
                 self._mma_pv_ptx(
                     pv_params,
@@ -3199,7 +1627,7 @@ class FloodgateSparseMlaDecodeFP8:
             common_params.load_k_pipeline.consumer_release(load_v_consumer_state)
         else:
             load_v_pipeline.consumer_release(load_v_consumer_state)
-        self._tile_stamp(common_params, tile, 6)
+        pass
         load_v_consumer_state.advance()
         pv_params.p_mma_pipeline.consumer_release(p_mma_consumer_state)
         p_mma_consumer_state.advance()
@@ -3761,15 +2189,7 @@ class FloodgateSparseMlaDecodeFP8:
         k_tile_count_init = k_tile_count
         while k_tile_count > 0:
             if cutlass.const_expr(self.trace_tiles_ext):
-                self._tile_stamp(
-                    common_params,
-                    self._tile_index(
-                        k_tile_count_init - k_tile_count, p_cor_consumer_state, common_params
-                    ),
-                    6,
-                    common_params.tidx % (self.num_compute_warps * self.threads_per_warp) == 0,
-                    ext=True,
-                )
+                pass
             p_cor_consumer_state, row_sum, row_max, correction_factor, no_correction = (
                 self.get_correction_factor(common_params, p_cor_consumer_state)
             )
@@ -3785,7 +2205,7 @@ class FloodgateSparseMlaDecodeFP8:
             if cutlass.const_expr(self.tile_desc and self.trace_tiles):
                 tile = tile - 1
             lead_warp = common_params.tidx % (self.num_compute_warps * self.threads_per_warp) == 0
-            self._tile_stamp(common_params, tile, 14, lead_warp)
+            pass
             if cutlass.const_expr(getattr(common_params, "dry", None) is not None):
                 # A rehearsal unit (code_warmup) rescales O at every tile, so the rescale's code
                 # runs as well.
@@ -3802,7 +2222,7 @@ class FloodgateSparseMlaDecodeFP8:
                 )
             k_tile_count = k_tile_count - 1
             if k_tile_count == 0:
-                self._tile_stamp(common_params, tile, 23, lead_warp)
+                pass
                 if cutlass.const_expr(self.tile_desc):
                     mma_o_consumer_state = self._epilogue_desc(
                         common_params,
@@ -3820,7 +2240,7 @@ class FloodgateSparseMlaDecodeFP8:
                         row_sum,
                         row_max,
                     )
-                self._tile_stamp(common_params, tile, 24, lead_warp)
+                pass
         return p_cor_consumer_state, mma_o_consumer_state
 
     @cute.jit
@@ -4108,7 +2528,7 @@ class FloodgateSparseMlaDecodeFP8:
         if cutlass.const_expr(not s_landed):
             softmax_params.mma_s_pipeline.consumer_wait(mma_s_consumer_state)
         lead_warp = common_params.tidx % (self.num_compute_warps * self.threads_per_warp) == 0
-        self._tile_stamp(common_params, k_index, 7, lead_warp)
+        pass
 
         # load S from tmem
         tStS_shape = softmax_params.tiled_mma_qk.partition_shape_C(
@@ -4303,7 +2723,7 @@ class FloodgateSparseMlaDecodeFP8:
         # arrive_and_wait gives us the acquire memory ordering needed for the
         # load_other_group_metadata read below. g0's first wait is satisfied
         # by g1's per-work pre-arrive of bar_0 (init-phase trick).
-        self._tile_stamp(common_params, k_index, 2, lead_warp, ext=True)
+        pass
         if cutlass.const_expr(not self.one_softmax):
             if is_second_compute_warp:
                 self.softmax_order_bar_1.arrive_and_wait()
@@ -4316,7 +2736,7 @@ class FloodgateSparseMlaDecodeFP8:
         # peer's prev values so the subsequent correction = exp2(prev_global -
         # this_global) and the row_sum update gives running_sum_after_this_tile
         # = GLOBAL state.
-        self._tile_stamp(common_params, k_index, 8, lead_warp)
+        pass
         if cutlass.const_expr(not self.one_softmax):
             other_row_max, other_row_sum = self.load_other_group_metadata(
                 common_params, softmax_params, p_cor_producer_state
@@ -4405,15 +2825,15 @@ class FloodgateSparseMlaDecodeFP8:
         rP_copy_view = smem_thr_copy.retile(tTR_rS)
         sP_copy_view = smem_thr_copy.partition_D(sP_mk_view)
 
-        self._tile_stamp(common_params, k_index, 3, lead_warp, ext=True)
+        pass
         softmax_params.p_mma_pipeline.producer_acquire(p_mma_producer_state)
-        self._tile_stamp(common_params, k_index, 4, lead_warp, ext=True)
+        pass
         cute.copy(smem_tiled_copy, rP_copy_view, sP_copy_view)
 
         # fence between smem store and mma o
         cute.arch.fence_view_async_shared()
         softmax_params.p_mma_pipeline.producer_commit(p_mma_producer_state)
-        self._tile_stamp(common_params, k_index, 9, lead_warp)
+        pass
         p_mma_producer_state.advance()
 
         # row_sum update: tunePerf peer-inheritance pattern.
@@ -4474,7 +2894,7 @@ class FloodgateSparseMlaDecodeFP8:
                 else:
                     self.softmax_order_bar_1.arrive()  # g0 -> g1
 
-        self._tile_stamp(common_params, k_index, 10, lead_warp)
+        pass
         mma_s_consumer_state.advance()
 
         return (
@@ -4686,9 +3106,9 @@ class FloodgateSparseMlaDecodeFP8:
         """Wait for the O accumulator's D tile ``iter_n``, scale it in TMEM by
         ``correction_factor`` (unless ``skip_correction``) and release it."""
         if cutlass.const_expr(self.trace_tiles_ext):
-            self._tile_stamp(common_params, tile, 7 + iter_n, lead_warp, ext=True)
+            pass
         common_params.mma_o_pipeline.consumer_wait(mma_o_consumer_state)
-        self._tile_stamp(common_params, tile, 11 + iter_n, lead_warp)
+        pass
         if not skip_correction:
             self._rescale_tmem(common_params, iter_n, correction_factor)
         cute.arch.fence_view_async_tmem_store()
@@ -4758,7 +3178,7 @@ class FloodgateSparseMlaDecodeFP8:
                 lead_warp,
             )
             mma_o_consumer_state.advance()
-        self._tile_stamp(common_params, tile, 13, lead_warp)
+        pass
 
         return mma_o_consumer_state
 
@@ -5102,7 +3522,7 @@ class FloodgateSparseMlaDecodeFP8:
         if active:
             cute.arch.mbarrier_wait(cb.lse_bar, 0)
             if cutlass.const_expr(has_tiles):
-                self._tile_stamp(common_params, 0, 25, tidx == 0)
+                pass
             # 2a. The log-sum-exp, from one of the head's two threads (t and t + 64 share a head,
             #     as in the row-sum exchange).
             if tidx < 64:
@@ -5165,7 +3585,7 @@ class FloodgateSparseMlaDecodeFP8:
                 common_params.mma_o_pipeline.consumer_release(mma_o_consumer_state)
                 mma_o_consumer_state.advance()
         if cutlass.const_expr(has_tiles):
-            self._tile_stamp(common_params, 0, 26, tidx == 0)
+            pass
         # 3. Weighted sum of the owned slice over the pairs (the own pair's part was written
         #    locally by this CTA's threads).
         sRcv = cute.make_tensor(cb.rcv, cute.make_layout(pairs * 64 * dims))
@@ -5174,7 +3594,7 @@ class FloodgateSparseMlaDecodeFP8:
         if is_owner:
             cute.arch.mbarrier_wait(cb.o_bar, 0)
             if cutlass.const_expr(has_tiles):
-                self._tile_stamp(common_params, 0, 27, tidx == 0)
+                pass
             if cutlass.const_expr(bulk):
                 # Every sender's copy to this CTA has landed: tell the senders (before this CTA's
                 # output stores, which the arrival's release would otherwise wait for).
@@ -5224,13 +3644,13 @@ class FloodgateSparseMlaDecodeFP8:
                 rOut.store((acc * inv).to(self.o_dtype))
                 cute.autovec_copy(rOut, gChunk)
         if cutlass.const_expr(has_tiles):
-            self._tile_stamp(common_params, 0, 31, tidx == 0)
+            pass
         if cutlass.const_expr(bulk):
             if active:
                 # This CTA's copies have landed in every owner once each has received all.
                 cute.arch.mbarrier_wait(cb.lse_bar, 1)
         if cutlass.const_expr(has_tiles):
-            self._tile_stamp(common_params, 0, 28, tidx == 0)
+            pass
         return mma_o_consumer_state
 
     @cute.jit
@@ -5298,220 +3718,12 @@ class FloodgateSparseMlaDecodeFP8:
         self.epilogue_exchange_sync_bar.wait()
         return mma_o_consumer_state
 
-    def make_and_init_load_qkv_pipeline(
-        self, load_qkv_mbar_ptr, cta_layout_vmnk, load_stages, tx_count
-    ) -> pipeline.PipelineTmaUmma:
-        """Create and initialize the tma load qkv pipeline.
 
-        :param load_qkv_mbar_ptr: The load qkv mbar pointer
-        :type load_qkv_mbar_ptr: cute.Tensor
-        :param cta_layout_vmnk: The cta layout vmnk
-        :type cta_layout_vmnk: tuple[int, int, int]
-        :param load_stages: The load stages
-        :type load_stages: list[int]
-        :param tx_count: The tx count
-        :type tx_count: int
 
-        :return: The tma load qkv pipeline
-        :rtype: pipeline.PipelineTmaUmma
-        """
-        load_qkv_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, len([self.load_tma_k_warp_id])
-        )
-        load_qkv_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, len([self.mma_qk_warp_id])
-        )
-        return pipeline.PipelineTmaUmma.create(
-            barrier_storage=load_qkv_mbar_ptr,
-            num_stages=load_stages,
-            producer_group=load_qkv_producer_group,
-            consumer_group=load_qkv_consumer_group,
-            tx_count=tx_count,
-            cta_layout_vmnk=cta_layout_vmnk,
-            defer_sync=True,
-        )
 
-    def make_and_init_cp_async_umma_pipeline(
-        self, mbar_ptr, cta_layout_vmnk, num_stages
-    ) -> pipeline.PipelineAsyncUmma:
-        """K stage pipeline: ``cp.async`` producer warp, 2-CTA UMMA consumer.
 
-        The full barrier of each CTA counts the ``noinc`` arrivals of its loader warp's lanes. The
-        empty barrier of each CTA counts three arrivals: the QK MMA commit (multicast to both
-        CTAs), this CTA's V warp once its own V stage has landed (the copies out of this K stage
-        into it are done) and the peer's V warp once the peer's V stage has landed.
-        """
-        producer = (
-            pipeline.PipelineOp.AsyncLoad,
-            pipeline.CooperativeGroup(
-                pipeline.Agent.Thread, self.threads_per_warp * self.k_loader_warps
-            ),
-        )
-        consumer = (
-            pipeline.PipelineOp.TCGen05Mma,
-            pipeline.CooperativeGroup(pipeline.Agent.Thread, 3),
-        )
-        return pipeline.PipelineAsyncUmma(
-            pipeline.MbarrierArray(mbar_ptr, num_stages, producer),
-            pipeline.MbarrierArray(mbar_ptr + num_stages, num_stages, consumer),
-            num_stages,
-            None,
-            pipeline.PipelineAsyncUmma._compute_peer_cta_mask(cta_layout_vmnk),
-            tcgen05.CtaGroup.TWO,
-        )
 
-    def make_and_init_v_from_k_pipeline(
-        self, mbar_ptr, cta_layout_vmnk, num_stages
-    ) -> pipeline.PipelineAsyncUmma:
-        """V stage pipeline: DSMEM bulk copies (transaction bytes) feeding 2-CTA UMMA.
 
-        The producer commit is one ``arrive_and_expect_tx`` for the four 8 KB blocks a V stage
-        receives (two from this CTA, two from the peer).
-        """
-        blk_bytes = (self.mma_qk_tiler[1] // 2) * self.mma_qk_tiler[2]
-        v_stage_bytes = self.iterations_pv_n * self.iterations_pv_k * blk_bytes
-        producer = (
-            pipeline.PipelineOp.TmaLoad,
-            pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-        )
-        consumer = (
-            pipeline.PipelineOp.TCGen05Mma,
-            pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-        )
-        return pipeline.PipelineAsyncUmma(
-            pipeline.MbarrierArray(mbar_ptr, num_stages, producer, tx_count=v_stage_bytes),
-            pipeline.MbarrierArray(mbar_ptr + num_stages, num_stages, consumer),
-            num_stages,
-            None,
-            pipeline.PipelineAsyncUmma._compute_peer_cta_mask(cta_layout_vmnk),
-            tcgen05.CtaGroup.TWO,
-        )
-
-    def make_and_init_mma_s_pipeline(
-        self, mma_s_mbar_ptr, cta_layout_vmnk
-    ) -> pipeline.PipelineUmmaAsync:
-        """Create and initialize the mma s pipeline.
-
-        :param mma_s_mbar_ptr: The mma s mbar pointer
-        :type mma_s_mbar_ptr: cute.Tensor
-        :param cta_layout_vmnk: The cta layout vmnk
-        :type cta_layout_vmnk: tuple[int, int, int]
-
-        :return: The mma s pipeline
-        :rtype: pipeline.PipelineUmmaAsync
-        """
-
-        mma_s_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, len([self.mma_qk_warp_id])
-        )
-        consumer_thread_size = (
-            self.threads_per_warp * len(self.compute_warp_ids) * self.cluster_shape_mnk[0]
-        )
-        mma_s_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            consumer_thread_size,
-        )
-        return pipeline.PipelineUmmaAsync.create(
-            barrier_storage=mma_s_mbar_ptr,
-            num_stages=self.mma_s_stage,
-            producer_group=mma_s_producer_group,
-            consumer_group=mma_s_consumer_group,
-            cta_layout_vmnk=cta_layout_vmnk,
-            defer_sync=True,
-        )
-
-    def make_and_init_p_mma_pipeline(
-        self, p_mma_mbar_ptr, cta_layout_vmnk
-    ) -> pipeline.PipelineAsyncUmma:
-        """Create and initialize the p mma pipeline.
-
-        :param p_mma_mbar_ptr: The p mma mbar pointer
-        :type p_mma_mbar_ptr: cute.Tensor
-        :param cta_layout_vmnk: The cta layout vmnk
-        :type cta_layout_vmnk: tuple[int, int, int]
-
-        :return: The p mma pipeline
-        :rtype: pipeline.PipelineAsyncUmma
-        """
-
-        producer_thread_size = (
-            self.threads_per_warp * len(self.compute_warp_ids) * self.cluster_shape_mnk[0]
-        )
-        p_mma_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            producer_thread_size,
-        )
-        p_mma_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, len([self.mma_pv_warp_id])
-        )
-        return pipeline.PipelineAsyncUmma.create(
-            barrier_storage=p_mma_mbar_ptr,
-            num_stages=self.p_mma_stage,
-            producer_group=p_mma_producer_group,
-            consumer_group=p_mma_consumer_group,
-            cta_layout_vmnk=cta_layout_vmnk,
-            defer_sync=True,
-        )
-
-    def make_and_init_p_cor_pipeline(self, p_cor_mbar_ptr) -> pipeline.PipelineAsyncUmma:
-        """Create and initialize the p correction pipeline.
-
-        :param p_cor_mbar_ptr: The p correction mbar pointer
-        :type p_cor_mbar_ptr: cute.Tensor
-
-        :return: The p correction pipeline
-        :rtype: pipeline.PipelineAsyncUmma
-        """
-
-        producer_thread_size = self.threads_per_warp * len(self.compute_warp_ids)
-        p_cor_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            producer_thread_size,
-        )
-        p_cor_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            producer_thread_size,
-        )
-        return pipeline.PipelineAsync.create(
-            barrier_storage=p_cor_mbar_ptr,
-            num_stages=self.p_cor_stage,
-            producer_group=p_cor_producer_group,
-            consumer_group=p_cor_consumer_group,
-            defer_sync=True,
-        )
-
-    def make_and_init_mma_o_pipeline(
-        self, mma_o_mbar_ptr, cta_layout_vmnk
-    ) -> pipeline.PipelineUmmaAsync:
-        """Create and initialize the mma o pipeline.
-
-        :param mma_o_mbar_ptr: The mma o mbar pointer
-        :type mma_o_mbar_ptr: cute.Tensor
-        :param cta_layout_vmnk: The cta layout vmnk
-        :type cta_layout_vmnk: tuple[int, int, int]
-
-        :return: The mma o pipeline
-        :rtype: pipeline.PipelineUmmaAsync
-        """
-
-        mma_o_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, len([self.mma_pv_warp_id])
-        )
-        consumer_thread_size = (
-            self.threads_per_warp * len(self.compute_warp_ids) * self.cluster_shape_mnk[0]
-        )
-        mma_o_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            consumer_thread_size,
-        )
-        return pipeline.PipelineUmmaAsync.create(
-            barrier_storage=mma_o_mbar_ptr,
-            num_stages=self.mma_o_stage,
-            producer_group=mma_o_producer_group,
-            consumer_group=mma_o_consumer_group,
-            cta_layout_vmnk=cta_layout_vmnk,
-            defer_sync=True,
-        )
 
     def _create_tile_scheduler(self, params, blk_coord, grid_shape):
         if cutlass.const_expr(self.cluster_combine):
@@ -5647,106 +3859,3 @@ class FloodgateSparseMlaDecodeFP8:
             acc_lse = cute.make_tensor(acc_lse_iter, acc_lse_layout)
         return acc_o, acc_lse
 
-    @staticmethod
-    def can_implement(
-        B: int,
-        S: int,
-        K: int,
-        H: int,
-        L: int,
-        R: int,
-        in_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
-        split_kv: int,
-        is_persistent: bool,
-        is_var_seq: bool,
-        is_var_split_kv: bool,
-        page_size: int,
-    ) -> bool:
-        """Check if the MLA kernel can be implemented.
-
-        :param B: The batch size of the output tensor C
-        :type B: int
-        :param S: The sequence length of the output tensor C
-        :type S: int
-        :param K: The width of the output tensor KV
-        :type K: int
-        :param H: The number of heads of the output tensor C
-        :type H: int
-        :param L: The number of latent dimensions of the tensor KV
-        :type L: int
-        :param R: The number of rope dimensions of the tensor C_rope
-        :type R: int
-        :param in_dtype: The data type of the input tensor
-        :type in_dtype: Type[cutlass.Numeric]
-        :param out_dtype: The data type of the output tensor
-        :type out_dtype: Type[cutlass.Numeric]
-        :param acc_dtype: The data type of the accumulator
-        :type acc_dtype: Type[cutlass.Numeric]
-        :param lse_dtype: The data type of the log-sum-exp
-        :type lse_dtype: Type[cutlass.Numeric]
-        :param mma_qk_tiler_mn: The tile shape of the query-key matrix multiplication
-        :type mma_qk_tiler_mn: Tuple[int, int]
-        :param mma_pv_tiler_mn: The tile shape of the probability-value matrix multiplication
-        :type mma_pv_tiler_mn: Tuple[int, int]
-        :param split_kv: The split key-value of the output tensor C
-        :type split_kv: int
-        :param is_persistent: Whether to use persistent kernel optimization
-        :type is_persistent: bool
-        :param is_var_seq: Whether to use variable sequence length
-        :type is_var_seq: bool
-        :param is_var_split_kv: Whether to use variable split_kv
-        :type is_var_split_kv: bool
-        :param page_size: The page size of the page table
-        :type page_size: int
-
-        :return: Whether the MLA kernel can be implemented
-        :rtype: bool
-        """
-        if L != 512 or R != 64:
-            return False
-        if in_dtype not in [cutlass.Float8E4M3FN]:
-            return False
-        # The epilogue stores through ``self.o_dtype`` (= o.element_type) with a
-        # width-adaptive autovec copy, so a bf16 output is supported alongside
-        # fp8 (matches flashinfer's mla_decode_fp8 can_implement). Inputs stay
-        # fp8; only the attention output dtype is widened.
-        if out_dtype not in [cutlass.Float8E4M3FN, cutlass.BFloat16]:
-            return False
-        if acc_dtype != cutlass.Float32 or lse_dtype != cutlass.Float32:
-            return False
-        # page size equals 1 is prohibited by tma specification, not 128B aligned.
-        if mma_qk_tiler_mn[1] % page_size != 0 or page_size == 1:
-            return False
-        if mma_qk_tiler_mn[0] != mma_pv_tiler_mn[0] or mma_qk_tiler_mn[0] != 128:
-            return False
-        if is_var_split_kv and not is_var_seq:
-            return False
-        if H <= 0 or mma_qk_tiler_mn[0] < H:
-            return False
-        # Query (token, head) rows are packed continuously into 128-row M
-        # tiles.  A partial final tile is supported, so any H <= M_tile and
-        # S >= 1 is valid.
-        if S < 1:
-            return False
-        if K <= 0:
-            return False
-
-        # The performance is not good when split_kv is not in [1, 32].
-        if split_kv < 1 or split_kv > 32:
-            return False
-
-        # split_kv > 0 is a caller-forced split count.
-        # The reduction kernel holds one LSE scale per split in a
-        # MAX_SPLITS-element SMEM array, and the split-KV workspace is indexed
-        # with 32-bit element arithmetic. Include padding in the final M tile;
-        # automatic split counts are checked again after host resolution.
-        padded_rows = ((S * H + 127) // 128) * 128
-        if split_kv > 0 and B * padded_rows * split_kv * (L + 1) >= 2**31:
-            return False
-
-        return True

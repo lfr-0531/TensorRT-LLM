@@ -10732,23 +10732,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
         kernel_cache = dict()
         c_dtype = cutlass.Float8E4M3FN
 
-        def __init__(
-            self,
-            use_tvm_ffi: bool = False,
-            early_dependents: bool = False,
-            reserve_sms: int = 0,
-        ):
+        def __init__(self, use_tvm_ffi: bool = False):
             # Always the direct launch path: with every operand a raw pointer
             # there is no DLPack tensor for the TVM-FFI env stream to bind to
             # ("EnvStream cannot be detected in wrapper_strided_c").
             super().__init__(use_tvm_ffi=False)
-            self.early_dependents = early_dependents
-            self.reserve_sms = reserve_sms
-
-        def unique_id(self):
-            return tuple(
-                v for k, v in self.__dict__.items() if k != "reserve_sms"
-            )
 
         def forward(
             self,
@@ -10781,8 +10769,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
             cache_key = (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn,
-                         raster_along, swizzle_size, self.early_dependents,
-                         self.reserve_sms)
+                         raster_along, swizzle_size)
             if cache_key not in self.__class__.kernel_cache:
                 gemm = self.__class__.kernel_class(
                     cutlass.Float32,  # acc_dtype
@@ -10791,18 +10778,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     cluster_shape_mn=cluster_shape_mn,
                     swizzle_size=swizzle_size,
                     raster_along=raster_along,
-                    early_dependents=self.early_dependents,
                 )
                 hardware_info = cutlass.utils.HardwareInfo()
-                cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1]
                 max_active_clusters = hardware_info.get_max_active_clusters(
-                    cluster_size)
-                if self.reserve_sms > 0:
-                    sms = torch.cuda.get_device_properties(
-                        a_tensor.device).multi_processor_count
-                    max_active_clusters = min(
-                        max_active_clusters,
-                        max(1, (sms - self.reserve_sms) // cluster_size))
+                    cluster_shape_mn[0] * cluster_shape_mn[1])
                 compiled_gemm = cute.compile(
                     gemm.wrapper_strided_c,
                     m,

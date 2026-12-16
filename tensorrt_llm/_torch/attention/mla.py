@@ -1911,7 +1911,6 @@ class MLA(nn.Module):
         **kwargs,
     ) -> torch.Tensor:
         num_tokens = q.shape[0]
-        gen_attn_override = kwargs.pop("gen_attn_override", None)
         q_nope, q_pe = q.view([-1, self.num_heads_tp, self.qk_head_dim]).split(
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
@@ -1946,17 +1945,13 @@ class MLA(nn.Module):
         if use_fp8_mla:
             mla_bmm1_scale = torch.empty(2, dtype=torch.float32, device=q.device)
             mla_bmm2_scale = torch.empty(1, dtype=torch.float32, device=q.device)
-            prepared_q = getattr(gen_attn_override, "quant_q_buffer", None)
-            if prepared_q is not None:
-                quant_q_buffer = prepared_q(num_tokens)
-            if quant_q_buffer is None:
-                quant_q_buffer = torch.empty(
-                    num_tokens,
-                    self.num_heads_tp,
-                    (self.kv_lora_rank + self.qk_rope_head_dim),
-                    dtype=torch.uint8,
-                    device=q.device,
-                )
+            quant_q_buffer = torch.empty(
+                num_tokens,
+                self.num_heads_tp,
+                (self.kv_lora_rank + self.qk_rope_head_dim),
+                dtype=torch.uint8,
+                device=q.device,
+            )
 
         if hasattr(self, "k_b_proj_trans"):
             fused_q = torch.empty(
@@ -1982,18 +1977,6 @@ class MLA(nn.Module):
                 )
             fuse_fp4_q_quant = fp4_mla
             fp4_rope_kwargs = {"fuse_fp4_q_quant": True} if fuse_fp4_q_quant else {}
-            k_b_proj_trans_bf16 = (
-                self.k_b_proj_trans
-                if self.k_b_proj_trans.dtype == torch.bfloat16
-                else getattr(self, "k_b_proj_trans_dequant", None)
-            )
-            bmm_fp8_q = getattr(gen_attn_override, "bmm_fp8_q", None)
-            q_latent_fp8 = (
-                bmm_fp8_q is not None
-                and quant_q_buffer is not None
-                and k_b_proj_trans_bf16 is not None
-                and bmm_fp8_q(num_tokens)
-            )
 
             def _mla_gen_rope():
                 if self.apply_rotary_emb:
@@ -2010,30 +1993,8 @@ class MLA(nn.Module):
                 else:
                     # Fused backend (TRTLLM): RoPE, latent-cache append and the
                     # trtllm-gen scheduler buffers are all produced in-kernel.
-                    fused_rope = getattr(gen_attn_override, "fused_rope", None)
                     if self.kv_cache_dtype == "fp8_ds_mla":
                         fused_q[..., self.kv_lora_rank :] = q_pe
-                    elif fused_rope is not None:
-                        fused_rope(
-                            fused_q,
-                            q_pe,
-                            latent_cache,
-                            quant_q_buffer,
-                            lambda: self.mqa.mla_rope_generation(
-                                fused_q,
-                                q_pe,
-                                latent_cache,
-                                attn_metadata,
-                                cu_q_seqlens,
-                                cu_kv_seqlens,
-                                fmha_scheduler_counter,
-                                mla_bmm1_scale,
-                                mla_bmm2_scale,
-                                quant_q_buffer,
-                                **fp4_rope_kwargs,
-                            ),
-                            q_latent_fp8=q_latent_fp8,
-                        )
                     else:
                         self.mqa.mla_rope_generation(
                             fused_q,
@@ -2063,16 +2024,7 @@ class MLA(nn.Module):
                 rope_stream = None
             else:
                 rope_stream = self.aux_stream
-            if q_latent_fp8:
-                gen_attn_override.bmm_fp8_q_run(
-                    q_nope.transpose(0, 1),
-                    k_b_proj_trans_bf16,
-                    quant_q_buffer.view(torch.float8_e4m3fn)[..., : self.kv_lora_rank].transpose(
-                        0, 1
-                    ),
-                )
-                _mla_gen_rope()
-            elif self.k_b_proj_trans.dtype == torch.bfloat16:
+            if self.k_b_proj_trans.dtype == torch.bfloat16:
                 # [num_heads, num_tokens, self.qk_nope_head_dim]
                 q_nope_t = q_nope.transpose(0, 1)
                 # [num_heads, num_tokens, self.kv_lora_rank]
@@ -2128,29 +2080,26 @@ class MLA(nn.Module):
             raise RuntimeError("MLA absorption requires k_b_proj_trans")
 
         helix_v_up = self._helix_v_up_before_exchange
-        if gen_attn_override is not None:
-            attn_out_latent = gen_attn_override(quant_q_buffer)
-        else:
-            attn_out_latent = self._attn_forward_gen(
-                self.mqa,
-                fused_q,
-                None,
-                None,
-                position_ids,
-                attn_metadata,
-                attention_input_type=AttentionInputType.generation_only,
-                out_scale=self.out_scale,
-                latent_cache=latent_cache,  # kvcache and k_pe
-                q_pe=q_pe,  # used by `invokeMLARopeGeneration`
-                cu_q_seqlens=cu_q_seqlens,  # used by `mlaGeneration`
-                cu_kv_seqlens=cu_kv_seqlens,  # used by `mlaGeneration`
-                fmha_scheduler_counter=fmha_scheduler_counter,  # used by `mlaGeneration`
-                mla_bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
-                mla_bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
-                quant_q_buffer=quant_q_buffer,  # used by `mlaGeneration`
-                helix_v_up=helix_v_up,
-                **kwargs,
-            )
+        attn_out_latent = self._attn_forward_gen(
+            self.mqa,
+            fused_q,
+            None,
+            None,
+            position_ids,
+            attn_metadata,
+            attention_input_type=AttentionInputType.generation_only,
+            out_scale=self.out_scale,
+            latent_cache=latent_cache,  # kvcache and k_pe
+            q_pe=q_pe,  # used by `invokeMLARopeGeneration`
+            cu_q_seqlens=cu_q_seqlens,  # used by `mlaGeneration`
+            cu_kv_seqlens=cu_kv_seqlens,  # used by `mlaGeneration`
+            fmha_scheduler_counter=fmha_scheduler_counter,  # used by `mlaGeneration`
+            mla_bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
+            mla_bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
+            quant_q_buffer=quant_q_buffer,  # used by `mlaGeneration`
+            helix_v_up=helix_v_up,
+            **kwargs,
+        )
         fused_q = None
 
         if helix_v_up:
@@ -2169,10 +2118,6 @@ class MLA(nn.Module):
         attn_out_latent = attn_out_latent.view([-1, self.num_heads_tp_cp, self.kv_lora_rank])
 
         attn_output = output.view([num_tokens, self.num_heads_tp_cp, self.v_head_dim])
-
-        v_absorb = getattr(gen_attn_override, "v_absorb", None)
-        if v_absorb is not None and v_absorb(attn_out_latent, attn_output):
-            return output
 
         if self.v_b_proj.dtype == torch.bfloat16:
             # [num_heads, seq, kv_lora_rank] x [num_heads, kv_lora_rank, v_head_dim]

@@ -45,14 +45,99 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import OperandMajorMode
 from cutlass.cutlass_dsl import dsl_user_op
 
-from .unfused_v2_decode_fp8 import (
-    globaltimer_lo,
-    ld_shared_v4,
-    ldg_cg_f32_if,
-    pack_bf16x2,
-    st_global_i32,
-)
-from .ptx_math import bits_f32, f32_bits
+@dsl_user_op
+def globaltimer_lo(*, loc=None, ip=None) -> cutlass.Int32:
+    return cutlass.Int32(
+        llvm.inline_asm(
+            cutlass.Int32.mlir_type, [], "mov.u32 $0, %globaltimer_lo;", "=r",
+            has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc, ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_shared_v4(addr, *, loc=None, ip=None) -> list:
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([cutlass.Int32.mlir_type] * 4),
+        [cutlass.Int32(addr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
+        has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc, ip=ip,
+    )
+    return [cutlass.Int32(llvm.extractvalue(cutlass.Int32.mlir_type, out, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
+@dsl_user_op
+def ldg_cg_f32_if(addr, pred, default=0.0, *, loc=None, ip=None) -> cutlass.Float32:
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Int64(addr).ir_value(loc=loc, ip=ip), cutlass.Int32(pred).ir_value(loc=loc, ip=ip), cutlass.Float32(default).ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred p; setp.ne.s32 p, $2, 0; mov.f32 $0, $3; @p ld.global.cg.f32 $0, [$1]; }",
+            "=f,l,r,f",
+            has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc, ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def pack_bf16x2(lo: cutlass.Float32, hi: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Int32:
+    return cutlass.Int32(
+        llvm.inline_asm(
+            cutlass.Int32.mlir_type,
+            [cutlass.Float32(lo).ir_value(loc=loc, ip=ip), cutlass.Float32(hi).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 a, b; cvt.rn.bf16.f32 a, $1; cvt.rn.bf16.f32 b, $2; mov.b32 $0, {a, b}; }",
+            "=r,f,f",
+            has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc, ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_global_i32(addr, val, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip), cutlass.Int32(val).ir_value(loc=loc, ip=ip)],
+        "st.global.s32 [$0], $1;",
+        "l,r",
+        has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc, ip=ip,
+    )
+
+
+@cute.jit
+def f32_bits(x):
+    return cutlass.Int32(
+        llvm.inline_asm(
+            cutlass.Int32.mlir_type,
+            [cutlass.Float32(x).ir_value()],
+            "mov.b32 $0, $1;",
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@cute.jit
+def bits_f32(x):
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [cutlass.Int32(x).ir_value()],
+            "mov.b32 $0, $1;",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
 
 LAT = 512
 M_TILE = 128

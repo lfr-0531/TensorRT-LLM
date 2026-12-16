@@ -883,9 +883,6 @@ class Indexer(nn.Module):
         self.wq_b = self.wk = self.k_norm = self.weights_proj = self.rotary_emb = None
         self._fused_wk_wp_weight: Optional[torch.Tensor] = None
         self._indexer_bf16 = False
-        self.floodgate_rescaled = None
-        self.floodgate_k_cached = False
-        self.floodgate_prep_rope = None
         self._deterministic_projection = (
             os.environ.get("FORCE_DETERMINISTIC") == "1"
             or os.environ.get("FORCE_ATTENTION_KERNEL_DETERMINISTIC") == "1"
@@ -1606,8 +1603,9 @@ class Indexer(nn.Module):
         """
         if metadata.kv_cache_manager is None or metadata.slot_mapping_fp8 is None:
             return
-        if self.floodgate_k_cached:
-            self.floodgate_k_cached = False
+        fg = getattr(metadata, "_floodgate_step", None)
+        if fg is not None and fg.k_cached_layer == self.layer_idx:
+            fg.k_cached_layer = -1
             return
 
         k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
@@ -2711,9 +2709,11 @@ class Indexer(nn.Module):
             return floodgate_indexer_prep.pre_indexer_proj(
                 self, qr, hidden_states_bf, position_ids, floodgate_step
             )
-        self.floodgate_rescaled = None
-        self.floodgate_k_cached = False
-        self.floodgate_prep_rope = None
+        st = getattr(floodgate_step, "step_state", None)
+        if st is not None:
+            st.rescaled = None
+            st.k_cached_layer = -1
+            st.prep_rope = None
         fused_out = self._project_k_and_weights(hidden_states_bf)
         indexer_k, weights = fused_out.split([self.head_dim, self.n_heads], dim=-1)
         # Cast indexer_k back to model dtype for downstream ops (k_norm, RoPE,

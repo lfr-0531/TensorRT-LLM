@@ -303,12 +303,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._cached_block_table_gen = None
         self._cached_req_idx_ctx = None
         self._cached_req_idx_gen = None
-        # Per-step transient state for Floodgate Unfused V2 (zero cross-step persistent state).
-        self.floodgate_fused_row_lens = None
-        self.floodgate_scan_plans = None
-        self.floodgate_unfused_selection = None
-        self.floodgate_rope_inputs = None
-        self.floodgate_deferred_split = None
+        self._floodgate_step = None
         # Cross-layer fan-out of the DSA index remap (TRTLLM_DISABLE_DSA_GROUP_REMAP).
         # `_group_remap_struct` is the (static) full+shared indexer
         # group layout; `_group_remap_batched` holds the current forward's
@@ -1662,11 +1657,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # (replay does not re-run this).
         self._group_remap_batched.clear()
         self.nvfp4_mla_context_fp8_scratch = None
-        self.floodgate_fused_row_lens = None
-        self.floodgate_scan_plans = None
-        self.floodgate_unfused_selection = None
-        self.floodgate_rope_inputs = None
-        self.floodgate_deferred_split = None
+        self._floodgate_step = None
 
     def _ensure_pool_view_cached(self):
         """Compute and cache values used by

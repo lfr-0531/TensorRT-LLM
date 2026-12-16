@@ -3,17 +3,18 @@
 """GPU unit tests for Floodgate Unfused V2 sparse decode (Kernel 1 scan_only + Kernel 2 attend_only)."""
 
 import math
-import os
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.dsa import floodgate_unfused_v2 as fgv2
-from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import (
-    UnfusedV2DecodeRunner,
-    VAbsorbRunner,
-)
+from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import V2ScanRunner
 from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import rescale_fp8_tokens
+from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.v_absorb import VAbsorbRunner
+from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.varlen_decode_fp8 import (
+    VarlenSparseMlaDecodeRunner,
+)
 
 
 def _make_decode_inputs(
@@ -86,6 +87,263 @@ def _reference_sparse_mla(q, kv_pool, lists, kept_counts, scale, pair_rows=False
     return out
 
 
+def _reference_v2_scan(
+    iq: torch.Tensor,
+    iw: torch.Tensor,
+    idx_kv: torch.Tensor,
+    idx_bt: torch.Tensor,
+    mla_bt: torch.Tensor,
+    lengths: torch.Tensor,
+    pair_rows: bool,
+) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute scores, thresholds and global pool IDs independently of the scan kernel."""
+    rows = iq.shape[0]
+    rpr = rows // idx_bt.shape[0]
+    page = idx_kv.shape[1]
+    packed = idx_kv.flatten(1)
+    keys = packed[:, : page * 128].view(torch.float8_e4m3fn).reshape(-1, page, 128).float()
+    scales = packed[:, page * 128 :].view(torch.float32)
+    pos = torch.arange(idx_bt.shape[1] * page, device=iq.device)
+    sample = (pos % 128 >= 64) & (pos % 128 < 80)
+    lists = []
+    counts = torch.zeros_like(lengths)
+    histograms = []
+    row_scores = []
+    gates = torch.zeros_like(lengths)
+    for req in range(idx_bt.shape[0]):
+        blocks = idx_bt[req].long()
+        k = keys[blocks].flatten(0, 1)
+        scale = scales[blocks].flatten()
+        pool_ids = (mla_bt[req, pos // page] * 2 + 1) * page + (pos % page).int()
+        masks = []
+        for j in range(rpr):
+            row = req * rpr + j
+            length = int(lengths[row])
+            dots = iq[row].float() @ k.T
+            scores = (dots.relu() * iw[row, :, None].float()).sum(0) * scale
+            row_scores.append(scores)
+            valid = pos < length
+            samples = scores[sample & valid]
+            # Only the histogram and published gate use the FP16 encoding.
+            bits = samples.half().view(torch.int16).int() & 0xFFFF
+            ordered = torch.where(bits >= 0x8000, bits ^ 0xFFFF, bits | 0x8000)
+            histograms.append(torch.bincount((ordered >> 8).long(), minlength=256))
+            e = 2048 * samples.numel() / length
+            rank = math.ceil(e + 0.5 * math.sqrt(e))
+            if length > 2048 and 0 < rank <= samples.numel():
+                gate = samples.topk(rank).values[-1]
+                gates[row] = gate.half().view(torch.int16).int() & 0xFFFF
+                valid = valid & (scores >= gate)
+            masks.append(valid)
+        for j in range(0, rpr, 2 if pair_rows else 1):
+            ids = pool_ids
+            keep = masks[j]
+            if pair_rows:
+                ids = ids | (masks[j].int() << 29) | (masks[j + 1].int() << 30)
+                keep = keep | masks[j + 1]
+            lists.append(ids[keep])
+            counts[req * rpr + j] = lists[-1].numel()
+    return lists, counts, torch.stack(histograms).int(), gates, torch.stack(row_scores)
+
+
+@pytest.mark.parametrize(
+    "lengths,rpr,idx_heads,page,pair_rows,planned,window,clusters,groups",
+    [
+        ((32768,), 1, 64, 64, False, True, False, None, 3),
+        ((1024, 2112, 2113, 4095), 1, 32, 32, False, False, False, None, 3),
+        ((32768, 2201), 2, 64, 32, False, False, False, 1, 3),
+        # The second request straddles a 128-step local and a 129-step global slice.
+        ((24576, 32768, 8448), 2, 64, 64, False, True, False, 2, 3),
+        ((8192, 8075), 4, 64, 64, False, True, True, 1, 2),
+        # Five requests exceed the four-request limit of a Q4 list item.
+        ((8192, 1024, 2113, 1440, 2115), 4, 64, 64, False, True, True, 1, 3),
+        ((8192, 2114), 4, 32, 64, True, False, False, None, 3),
+    ],
+)
+@pytest.mark.parametrize("local_scores", [False, True], ids=["global", "local"])
+def test_v2_scan_matches_fp32(
+    lengths: tuple[int, ...],
+    rpr: int,
+    idx_heads: int,
+    page: int,
+    pair_rows: bool,
+    planned: bool,
+    window: bool,
+    clusters: int | None,
+    groups: int,
+    local_scores: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check Kernel 1 alone, including ties, causal tails and both pair membership bits."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(117)
+    rows = len(lengths) * rpr
+    pages = math.ceil(max(lengths) / page)
+    blocks = len(lengths) * pages
+    cap = pages * page
+    lens = torch.tensor(lengths, device=device, dtype=torch.int32)
+    offsets = torch.arange(1 - rpr, 1, device=device, dtype=torch.int32)
+    ctx_lens = (lens[:, None] + offsets).flatten()
+    idx_bt = torch.randperm(blocks, generator=gen, device=device, dtype=torch.int32).view(-1, pages)
+    mla_bt = idx_bt.flip(1)
+    heads = 64 if pair_rows else 128
+    q = torch.empty(rows, heads, 576, device=device, dtype=torch.float8_e4m3fn)
+    kv_pool = q.new_empty((2 * blocks * page, 576))
+    out = torch.empty(rows, heads, 512, device=device, dtype=torch.bfloat16)
+
+    # Integer dot products over 32 dimensions, unit weights and binary scales keep every
+    # intermediate exact in FP16. This allows strict equality with the FP32 reference.
+    def ternary(*shape: int) -> torch.Tensor:
+        return torch.randint(-1, 2, shape, generator=gen, device=device, dtype=torch.int32)
+
+    keys = ternary(blocks, page, 128)
+    scales = torch.exp2(ternary(blocks, page).float())
+    query = ternary(rows, idx_heads, 128)
+    query.view(rows, idx_heads, 32, 4)[..., 1:] = 0
+    iw = ternary(rows, idx_heads).half()
+    iw[::2] = -1  # Exercise negative gates and reversed low-byte order.
+    if window:
+        # Encode sample numbers 0..1023 using ten heads. Each gate has ties among
+        # nonsampled keys, while ranks 265 and 264 have distinct scores.
+        pos = torch.arange(cap, device=device, dtype=torch.int32)
+        number = (pos // 128) * 16 + pos % 16
+        shifts = torch.arange(10, device=device, dtype=torch.int32)
+        keys[idx_bt[0], :, :10] = ((number[:, None] >> shifts) & 1).view(pages, page, 10)
+        scales[idx_bt[0]] = 1
+        query[:rpr] = 0
+        query[:rpr, :10, :10] = torch.eye(10, dtype=torch.int32, device=device)
+        iw[:rpr] = 0
+        iw[:rpr, :10] = -(1 << shifts).half()
+
+    iq = query.float().to(torch.float8_e4m3fn)
+    idx_kv = torch.empty(blocks, page, 1, 132, dtype=torch.uint8, device=device)
+    packed = idx_kv.flatten(1)
+    packed[:, : page * 128] = keys.float().to(torch.float8_e4m3fn).view(torch.uint8).flatten(1)
+    packed[:, page * 128 :] = scales.view(torch.uint8)
+    lists, states = V2ScanRunner.scratch(rows, cap, device)
+    monkeypatch.setenv("TRTLLM_FLOODGATE_LOCAL_SCORES", "1" if local_scores else "0")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_SCAN_STAGES", "6")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_SCAN_RING_EXTRA", "0")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_SCAN_GROUPS", str(groups))
+    stored = V2ScanRunner.scores_buffer(rows, cap, device, 8, 16)[:, :cap]
+
+    def scan() -> None:
+        cache = {} if planned else None
+        if cache is not None:
+            V2ScanRunner.plan_scan(cache, ctx_lens, rows, idx_bt, page, rpr, rpr, 8, clusters)
+        V2ScanRunner.run(
+            q,
+            kv_pool,
+            mla_bt,
+            iq,
+            iw,
+            None,
+            idx_kv,
+            idx_bt,
+            ctx_lens,
+            out,
+            1.0,
+            cap,
+            lists=lists,
+            states=states,
+            sample_stride=8,
+            sample_block=16,
+            sample_z=0.5,
+            topk=2048,
+            rows_per_request=rpr,
+            scan_rows=rpr,
+            pair_rows=pair_rows,
+            mla_block_scale=2,
+            mla_block_offset=1,
+            scan_plan_cache=cache,
+            max_clusters=clusters,
+            scan_only=True,
+            list_window=window,
+            pdl=planned,
+        )
+        if cache is not None:
+            assert len(cache) == 1
+
+    def check() -> None:
+        expected, counts, hist, gates, scores = _reference_v2_scan(
+            iq, iw, idx_kv, idx_bt, mla_bt, ctx_lens, pair_rows
+        )
+        if window:
+            assert gates[:4].short().view(torch.float16).tolist() == [-264, -264, -264, -263]
+        pos = torch.arange(cap, device=device)[None, :]
+        valid = pos < ctx_lens[:, None]
+        steps = (ctx_lens[rpr - 1 :: rpr] + 255) // 256
+        if local_scores:
+            sampled = (pos % 128 >= 64) & (pos % 128 < 80)
+            private = valid & ~sampled
+            if rpr == 2:
+                # Each Q2 step needs 512 bytes. Only slices of at most 128 steps
+                # fit, and a single row can have both kinds of score storage.
+                assert clusters is not None
+                first = (steps.cumsum(0) - steps).repeat_interleave(rpr)
+                step = first[:, None] + pos // 256
+                total = int(steps.sum())
+                for c in range(clusters):
+                    lo, hi = c * total // clusters, (c + 1) * total // clusters
+                    if hi - lo > 128:
+                        private &= (step < lo) | (step >= hi)
+            assert torch.isnan(stored[private]).all()
+            valid &= ~private
+        torch.testing.assert_close(stored[valid].float(), scores[valid], rtol=0, atol=0)
+        torch.testing.assert_close(states[:, 2], steps.repeat_interleave(rpr) * 8, rtol=0, atol=0)
+        torch.testing.assert_close(states[:, 0], counts, rtol=0, atol=0)
+        torch.testing.assert_close(states[:, 32:288], hist, rtol=0, atol=0)
+        torch.testing.assert_close(states[:, 4], gates, rtol=0, atol=0)
+        stride = 2 if pair_rows else 1
+        for i, wanted in enumerate(expected):
+            got = lists[i * stride : (i + 1) * stride].flatten()[: wanted.numel()]
+            # CTA reservations may race. Compare every ID and flag, including multiplicity.
+            torch.testing.assert_close(got.sort().values, wanted.sort().values, rtol=0, atol=0)
+            ids = got & ((1 << 29) - 1)
+            same_group = ids[1:] // 8 == ids[:-1] // 8
+            assert torch.all(ids[1:][same_group] < ids[:-1][same_group])
+
+    stored.fill_(torch.nan)
+    scan()
+    check()
+    if (planned and rpr == 1) or (local_scores and rpr == 2 and clusters == 1):
+        if rpr == 2:
+            ctx_lens[:2].copy_(24576 + offsets)
+            ctx_lens[2:].copy_(8192 + offsets)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            scan()
+        # Q2 has 128 steps at the limit and 129 one key later. Reuse the
+        # exact same graph and scratch addresses for both transitions.
+        replays = (2112, 2113) if rpr == 1 else (8192, 8193, 8192)
+        for length in replays:
+            if rpr == 1:
+                ctx_lens.fill_(length)
+            else:
+                ctx_lens[2:].copy_(length + offsets)
+            idx_bt.copy_(idx_bt.roll(1, 1))
+            mla_bt.copy_(mla_bt.roll(-1, 1))
+            stored.fill_(torch.nan)
+            graph.replay()
+            check()
+
+
+def test_wide_scan_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify the four-query dispatch with the live request lengths on the host."""
+    monkeypatch.delenv(fgv2.SCAN_ROWS_ENV, raising=False)
+    lens = torch.full((8,), 32768, dtype=torch.int32, device="cpu")
+    md = SimpleNamespace(kv_lens_runtime=lens, num_contexts=0, num_seqs=8)
+    assert fgv2._wide_scan(md, 4, 64)
+    assert not fgv2._wide_scan(md, 4, 32)
+    lens.fill_(25000)
+    assert fgv2._wide_scan(md, 4, 64)
+    lens[0] -= 1
+    assert not fgv2._wide_scan(md, 4, 64)
+
+
 def test_opt_in_disabled_by_default(monkeypatch):
     """Floodgate Unfused V2 must be opt-in and disabled by default."""
     monkeypatch.delenv(fgv2.UNFUSED_V2_ENV, raising=False)
@@ -102,9 +360,10 @@ def test_opt_in_disabled_by_default(monkeypatch):
         (128, 64, 32, 1, 8192, False),
         (128, 64, 128, 1, 4096, False),
         (128, 64, 8, 4, 8192, False),
+        (128, 64, 64, 4, 8192, False),
         (64, 32, 4, 1, 8192, False),
         (64, 32, 16, 4, 8192, True),
-        # Dense short-context path (L <= 2304 keeps all keys without dropping)
+        # Dense short-context path (no sample gate below 2113 keys)
         (128, 64, 4, 1, 1024, False),
     ],
 )
@@ -119,19 +378,20 @@ def test_unfused_v2_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair
     k_cap = 8192
     topk = 2048
     stride = 8
-    lists, states = UnfusedV2DecodeRunner.scratch(rows, k_cap, device)
+    lists, states = V2ScanRunner.scratch(rows, k_cap, device)
     states.zero_()
     out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
 
-    scan_rows = rpr if (rpr == 4 and num_reqs * ctx >= 450_000) else 0
-    UnfusedV2DecodeRunner.run(
+    threshold = fgv2.WIDE_SCAN_TOKENS_32 if idx_heads <= 32 else fgv2.WIDE_SCAN_TOKENS_64
+    scan_rows = rpr if (rpr == 4 and num_reqs * ctx >= threshold) else 0
+    V2ScanRunner.run(
         inp["q"], inp["kv_pool"], inp["idx_bt"], inp["iq"], inp["iw"], None, inp["idx_kv"],
         inp["idx_bt"], inp["kv_lens"], out, inp["scale"], k_cap, lists=lists, states=states,
         sample_stride=stride, topk=topk, rows_per_request=rpr, states_cleared=True, pdl=True,
         sample_z=0.5, row_cluster_pairs=0, pair_rows=pair_rows, scan_rows=scan_rows,
         scan_only=True, umma_ptx=True, split_combine_defer=False,
     )
-    att_sr = UnfusedV2DecodeRunner.scan_query_rows(rpr, scan_rows, stride)
+    att_sr = V2ScanRunner.scan_query_rows(rpr, scan_rows, stride)
     sel = fgv2.FloodgateSelection(
         topk_indices_global=lists,
         kept_counts_view=states[:rows, 0],
@@ -153,7 +413,7 @@ def test_unfused_v2_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair
         idx_bt=inp["idx_bt"],
         kv_lens=inp["kv_lens"],
     )
-    UnfusedV2DecodeRunner.run(
+    VarlenSparseMlaDecodeRunner.run(
         inp["q"], inp["kv_pool"], inp["idx_bt"], sel.idx_q, sel.idx_w, None, sel.idx_kv,
         sel.idx_bt, sel.kv_lens, out, inp["scale"], sel.k_cap, lists=sel.topk_indices_global,
         states=sel.states, sample_stride=0, topk=sel.topk, rows_per_request=sel.rows_per_request,
@@ -183,7 +443,7 @@ def test_unfused_v2_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair
 
 
 def test_unfused_v2_deferred_v_absorb_and_cuda_graph():
-    """Verify deferred split-KV V absorb (<=32 rows) and CUDA Graph capture/replay."""
+    """Verify deferred split-KV V absorb (<=8 rows) and CUDA Graph capture/replay."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("Blackwell SM100+ required")
 
@@ -192,28 +452,28 @@ def test_unfused_v2_deferred_v_absorb_and_cuda_graph():
     inp = _make_decode_inputs(num_reqs, 1, ctx, heads, idx_heads, seed=77, device=device)
     rows = inp["rows"]
     k_cap = 8192
-    lists, states = UnfusedV2DecodeRunner.scratch(rows, k_cap, device)
+    lists, states = V2ScanRunner.scratch(rows, k_cap, device)
     out_lat = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
     v_b_proj = (torch.randn(heads, v_dim, 512, device=device) * 0.1).to(torch.bfloat16)
     out_v = torch.empty((rows, heads, v_dim), dtype=torch.bfloat16, device=device)
 
     def _step():
         states.zero_()
-        UnfusedV2DecodeRunner.run(
+        V2ScanRunner.run(
             inp["q"], inp["kv_pool"], inp["idx_bt"], inp["iq"], inp["iw"], None, inp["idx_kv"],
             inp["idx_bt"], inp["kv_lens"], out_lat, inp["scale"], k_cap, lists=lists, states=states,
             sample_stride=8, topk=2048, rows_per_request=1, states_cleared=True, pdl=True,
             sample_z=0.5, row_cluster_pairs=0, scan_only=True, umma_ptx=True,
             split_combine_defer=False,
         )
-        UnfusedV2DecodeRunner.run(
+        VarlenSparseMlaDecodeRunner.run(
             inp["q"], inp["kv_pool"], inp["idx_bt"], inp["iq"], inp["iw"], None, inp["idx_kv"],
             inp["idx_bt"], inp["kv_lens"], out_lat, inp["scale"], k_cap, lists=lists, states=states,
             sample_stride=0, topk=2048, rows_per_request=1, attend_only=True, attend_early=False,
             attend_q_early=True, pdl=True, row_cluster_pairs=0, umma_ptx=True,
             split_combine_defer=True,
         )
-        split = UnfusedV2DecodeRunner.deferred_split
+        split = VarlenSparseMlaDecodeRunner.deferred_split
         assert split is not None
         VAbsorbRunner.run(
             out_v, w=v_b_proj, workspace=split.workspace, split_kv=split.split_kv,

@@ -209,10 +209,8 @@ class PersistentDenseGemmKernel:
         split_k_slices: int = 1,
         fp8_quantize_1x128: bool = False,
         use_direct_split_k_reduce: bool = False,
-        early_dependents: bool = False,
     ):
         self.acc_dtype: Type[cutlass.Numeric] = acc_dtype
-        self.early_dependents = early_dependents
         self.use_2cta_instrs = use_2cta_instrs
         self.cluster_shape_mn = cluster_shape_mn
         self.swizzle_size = swizzle_size
@@ -637,8 +635,6 @@ class PersistentDenseGemmKernel:
 
         # PDL: Wait for previous grid to finish
         griddepcontrol_wait()
-        if cutlass.const_expr(self.early_dependents):
-            griddepcontrol_launch_dependents()
 
         # Specialized TMA load warp
         if warp_idx == self.tma_warp_id:
@@ -994,8 +990,7 @@ class PersistentDenseGemmKernel:
             tmem.free(tmem_ptr)
 
         # PDL: Launch dependent kernels
-        if cutlass.const_expr(not self.early_dependents):
-            griddepcontrol_launch_dependents()
+        griddepcontrol_launch_dependents()
 
     @cute.kernel
     def _split_k_reduction_kernel(
