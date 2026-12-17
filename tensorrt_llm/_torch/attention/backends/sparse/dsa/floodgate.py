@@ -275,7 +275,7 @@ def run_scan_only(
         row_cluster_pairs=0, pair_rows=pair_rows, scan_rows=scan_rows, scan_only=True,
         scan_plans=scan_plans, umma_ptx=True, max_row_len=max_len,
     )  # fmt: skip
-    att_scan_rows = scan_rows if pair_rows else 0
+    att_scan_rows = FloodgateScanRunner.scan_query_rows(n, scan_rows, stride)
     return FloodgateSelection(
         topk_indices_global=lists,
         kept_counts_view=states[:rows, 0],
