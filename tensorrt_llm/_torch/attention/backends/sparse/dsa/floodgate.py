@@ -50,7 +50,7 @@ _index_heads: Optional[int] = None
 def _step_state(md) -> SimpleNamespace:
     st = getattr(md, "_floodgate_step", None)
     if st is None:
-        st = SimpleNamespace(row_lens=None, scan_plans=None, selection=None)
+        st = SimpleNamespace(row_lens=None, scan_plan_cache={}, selection=None)
         md._floodgate_step = st
     return st
 
@@ -104,7 +104,8 @@ def _policy(manager) -> Tuple[int, float]:
 
 
 def _list_cap(manager, topk: int) -> int:
-    return min(max(4 * topk, 8192), manager.max_seq_len)
+    cap = min(max(4 * topk, 8192), manager.max_seq_len)
+    return (cap + 127) // 128 * 128
 
 
 def _pdl() -> bool:
@@ -120,6 +121,8 @@ def _wide_scan(md, rows_per_request: int, index_heads: Optional[int] = None) -> 
         return False
     if mode == "4":
         return True
+    if getattr(md, "is_cuda_graph", False):
+        return md.num_generations >= (16 if index_heads <= 32 else 8)
     thresh = WIDE_SCAN_TOKENS_32 if index_heads <= 32 else WIDE_SCAN_TOKENS_64
     lens = getattr(md, "kv_lens_runtime", None)
     if lens is None or lens.device.type != "cpu":
@@ -152,22 +155,34 @@ def _step_applies(mla, md, num_gen_tokens: int) -> bool:
         and 0 < heads <= 128
         and heads % 16 == 0
         and mla.kv_lora_rank + mla.qk_rope_head_dim == 576
+        and getattr(md, "sparse_offload_state", None) is None
         and not getattr(md, "is_ragged_verify", False)
         and not getattr(md, "in_mtp_draft_loop", False)
         and not getattr(md, "skip_indexer_for_gen_reqs", False)
         and md.num_generations > 0
+        and num_gen_tokens > 0
         and num_gen_tokens % md.num_generations == 0
         and md.kv_cache_manager.tokens_per_block in (32, 64)
     )
 
 
-def _indexer_applies(indexer) -> bool:
+def _indexer_applies(indexer, md, n: int) -> bool:
+    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_fp8 import (
+        FloodgateScanRunner,
+    )
+
+    heads = indexer.n_heads
+    scan_rows = n if _wide_scan(md, n, heads) else 0
+    scan_qn = FloodgateScanRunner.scan_query_rows(n, scan_rows, DEFAULT_STRIDE)
+    cols = scan_qn * heads
     return (
         not indexer.use_fp4
         and indexer.compress_ratio == 1
         and indexer.head_dim == 128
-        and indexer.n_heads % 4 == 0
-        and indexer.n_heads <= 128
+        and 4 <= heads <= 128
+        and heads & (heads - 1) == 0
+        and cols <= 256
+        and cols % 16 == 0
         and not indexer.top_k.needs_gvr_prior
     )
 
@@ -186,7 +201,7 @@ def applies(mla, attn_metadata, num_gen_tokens: int, indexer_intermediates=None)
     ok = (
         indexer_intermediates is not None
         and _step_applies(mla, md, num_gen_tokens)
-        and _indexer_applies(indexer)
+        and _indexer_applies(indexer, md, num_gen_tokens // md.num_generations)
     )
     if not ok and st is not None:
         st.selection = None
@@ -206,19 +221,14 @@ def _scratch(rows: int, device: torch.device, cap: int) -> Tuple[torch.Tensor, t
     return buf
 
 
-def _scan_plans(md) -> Optional[torch.Tensor]:
+def _scan_plan_cache(md) -> dict | None:
     if os.environ.get(SCAN_PLAN_ENV, "1") == "0":
         return None
-    st = _step_state(md)
-    if st.scan_plans is None:
-        from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_fp8 import (
-            FloodgateScanRunner,
-        )
+    return _step_state(md).scan_plan_cache
 
-        st.scan_plans = torch.empty(
-            (FloodgateScanRunner.cta_pairs(), 4), dtype=torch.int32, device="cuda"
-        )
-    return st.scan_plans
+
+def _index_block_table(md) -> torch.Tensor:
+    return md.indexer_k_cache_block_offsets[md.num_contexts : md.num_contexts + md.num_generations]
 
 
 def _row_lens(md, n: int) -> torch.Tensor:
@@ -253,7 +263,7 @@ def run_scan_only(
     z: float,
     scan_rows: int,
     pair_rows: bool,
-    scan_plans: Optional[torch.Tensor],
+    scan_plan_cache: dict | None,
     block_scale: int,
     block_offset: int,
     max_len: int,
@@ -273,7 +283,7 @@ def run_scan_only(
         topk=topk, mla_block_scale=block_scale, mla_block_offset=block_offset,
         rows_per_request=n, states_cleared=True, pdl=_pdl(), sample_z=z,
         row_cluster_pairs=0, pair_rows=pair_rows, scan_rows=scan_rows, scan_only=True,
-        scan_plans=scan_plans, umma_ptx=True, max_row_len=max_len,
+        scan_plan_cache=scan_plan_cache, umma_ptx=True, max_row_len=max_len,
     )  # fmt: skip
     att_scan_rows = FloodgateScanRunner.scan_query_rows(n, scan_rows, stride)
     return FloodgateSelection(
@@ -328,16 +338,38 @@ def run_attend_only(
     )  # fmt: skip
 
 
+_PreparedIndexer = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def _rescale_indexer(
+    md, indexer_intermediates, lists: torch.Tensor, states: torch.Tensor, *, pdl: bool
+) -> _PreparedIndexer:
+    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import (
+        rescale_fp8_tokens,
+    )
+
+    rows = lists.shape[0]
+    q_fp8, _, _, weights, _ = indexer_intermediates
+    start = md.num_ctx_tokens
+    idx_q, idx_w = rescale_fp8_tokens(
+        q_fp8[start : start + rows].contiguous(),
+        weights[start : start + rows],
+        w_dtype=torch.float16,
+        clear=states,
+        pdl=pdl,
+    )
+    return idx_q, idx_w, lists, states
+
+
 def run(
     mla,
     attn_metadata,
     indexer_intermediates,
     quant_q_buffer: torch.Tensor,
+    *,
+    prepared: _PreparedIndexer | None = None,
 ) -> torch.Tensor:
     """Execute Floodgate decode for a selecting or shared DSA MLA layer."""
-    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import (
-        rescale_fp8_tokens,
-    )
     from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_fp8 import (
         FloodgateScanRunner,
     )
@@ -374,29 +406,19 @@ def run(
     indexer = mqa.indexer
     stride, z = _policy(manager)
     topk = indexer.index_topk
-    cap = _list_cap(manager, topk)
-    lists, states = _scratch(rows, q.device, cap)
-
-    q_fp8, _, _, weights, _ = indexer_intermediates
-    start = md.num_ctx_tokens
-    idx_q, idx_w = rescale_fp8_tokens(
-        q_fp8[start : start + rows].contiguous(),
-        weights[start : start + rows],
-        w_dtype=torch.float16,
-        clear=states,
-        pdl=_pdl(),
-    )
+    if prepared is None:
+        scratch = _scratch(rows, q.device, _list_cap(manager, topk))
+        prepared = _rescale_indexer(md, indexer_intermediates, *scratch, pdl=_pdl())
+    idx_q, idx_w, lists, states = prepared
     idx_kv = manager.get_indexer_k_cache_buffers(indexer.layer_idx)
-    idx_bt = md.indexer_k_cache_block_offsets[
-        md.num_contexts : md.num_contexts + md.num_generations
-    ]
+    idx_bt = _index_block_table(md)
     kv_lens = _row_lens(md, n)
     scan_rows = n if _wide_scan(md, n, indexer.n_heads) else 0
     pair_mode = os.environ.get(PAIR_ROWS_ENV, "auto")
     pair_rows = (
         pair_mode != "0"
         and n >= 2
-        and mla.num_heads_tp <= 64
+        and mla.num_heads_tp == 64
         and FloodgateScanRunner.default_pair_rows(mla.num_heads_tp, n, scan_rows, stride)
     )
     max_len = min(
@@ -406,9 +428,9 @@ def run(
     sel = run_scan_only(
         mla, md, q, pool, idx_q, idx_w, idx_kv, idx_bt, kv_lens, out, lists, states,
         rows=rows, n=n, topk=topk, stride=stride, z=z, scan_rows=scan_rows,
-        pair_rows=pair_rows, scan_plans=_scan_plans(md), block_scale=block_scale,
+        pair_rows=pair_rows, scan_plan_cache=_scan_plan_cache(md), block_scale=block_scale,
         block_offset=block_offset, max_len=max_len,
-    )
+    )  # fmt: skip
     st.selection = sel
     run_attend_only(mla, md, q, pool, out, sel, attend_epoch=0)
     return out.view(rows, mla.num_heads_tp * mla.kv_lora_rank)
@@ -445,23 +467,61 @@ def forward_generation(
         dtype=q.dtype,
         device=q.device,
     )
-    q_nope_out = fused_q[..., : mla.kv_lora_rank].transpose(0, 1)
-    if mla.k_b_proj_trans.dtype == torch.bfloat16:
-        mla._bmm_bf16_out(
-            q_nope.transpose(0, 1),
-            mla.k_b_proj_trans,
-            mla.k_b_proj_trans.transpose(1, 2),
-            q_nope_out,
-            mla._locality_domain_k_b_proj_trans_shards,
-        )
+
+    def _q_absorb() -> None:
+        q_nope_out = fused_q[..., : mla.kv_lora_rank].transpose(0, 1)
+        if mla.k_b_proj_trans.dtype == torch.bfloat16:
+            mla._bmm_bf16_out(
+                q_nope.transpose(0, 1),
+                mla.k_b_proj_trans,
+                mla.k_b_proj_trans.transpose(1, 2),
+                q_nope_out,
+                mla._locality_domain_k_b_proj_trans_shards,
+            )
+        else:
+            fp8_block_scaling_bmm_out(
+                q_nope,
+                mla.k_b_proj_trans,
+                mla.k_b_proj_trans_scale,
+                q_nope_out,
+                mla.k_b_proj_trans_dequant,
+                mla.use_cute_dsl_blockscaling_bmm,
+            )
+
+    prepared = None
+    indexer = mla.mqa.indexer
+    if indexer is None:
+        _q_absorb()
     else:
-        fp8_block_scaling_bmm_out(
-            q_nope,
-            mla.k_b_proj_trans,
-            mla.k_b_proj_trans_scale,
-            q_nope_out,
-            mla.k_b_proj_trans_dequant,
-            mla.use_cute_dsl_blockscaling_bmm,
+        from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_fp8 import (
+            FloodgateScanRunner,
+        )
+        from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
+
+        md = attn_metadata
+        manager = md.kv_cache_manager
+        scratch = _scratch(num_tokens, q.device, _list_cap(manager, indexer.index_topk))
+        cache = _scan_plan_cache(md)
+        if cache is not None and not cache:
+            n = num_tokens // md.num_generations
+            stride, _ = _policy(manager)
+            scan_rows = n if _wide_scan(md, n, indexer.n_heads) else 0
+            FloodgateScanRunner.plan_scan(
+                cache,
+                _row_lens(md, n),
+                num_tokens,
+                _index_block_table(md),
+                manager.tokens_per_block,
+                n,
+                scan_rows,
+                stride,
+            )
+
+        def _prepare_indexer() -> _PreparedIndexer:
+            return _rescale_indexer(md, indexer_intermediates, *scratch, pdl=False)
+
+        _, prepared = maybe_execute_in_parallel(
+            _q_absorb, _prepare_indexer, mla.ln_events[0], mla.ln_events[1], mla.aux_stream
         )
 
     num_seqs = attn_metadata.num_seqs
@@ -475,7 +535,9 @@ def forward_generation(
         quant_q_buffer,
     )
 
-    attn_out_latent = run(mla, attn_metadata, indexer_intermediates, quant_q_buffer)
+    attn_out_latent = run(
+        mla, attn_metadata, indexer_intermediates, quant_q_buffer, prepared=prepared
+    )
     fused_q = None
     attn_out_latent = attn_out_latent.view([-1, mla.num_heads_tp_cp, mla.kv_lora_rank])
     attn_output = output.view([num_tokens, mla.num_heads_tp_cp, mla.v_head_dim])

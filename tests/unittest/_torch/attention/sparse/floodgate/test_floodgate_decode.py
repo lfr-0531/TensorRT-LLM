@@ -4,6 +4,7 @@
 
 import math
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -343,6 +344,144 @@ def test_wide_scan_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not fg._wide_scan(md, 4, 64)
 
 
+@pytest.mark.parametrize("heads,threshold", [(64, 8), (32, 16)])
+def test_wide_scan_cuda_graph(heads: int, threshold: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Warmup and capture must pick the same width even with placeholder lengths."""
+    monkeypatch.delenv(fg.SCAN_ROWS_ENV, raising=False)
+    md = SimpleNamespace(
+        is_cuda_graph=True,
+        num_generations=threshold,
+        num_contexts=0,
+        num_seqs=threshold,
+        kv_lens_runtime=torch.ones(threshold, dtype=torch.int32, device="cpu"),
+    )
+    assert fg._wide_scan(md, 4, heads)
+    md.is_cuda_graph = False
+    assert not fg._wide_scan(md, 4, heads)
+    md.kv_lens_runtime.fill_(131072)
+    md.num_generations = md.num_seqs = threshold - 1
+    assert fg._wide_scan(md, 4, heads)
+    md.is_cuda_graph = True
+    assert not fg._wide_scan(md, 4, heads)
+    monkeypatch.setenv(fg.SCAN_ROWS_ENV, "4")
+    assert fg._wide_scan(md, 4, heads)
+    assert not fg._wide_scan(md, 4, 128)
+    assert not fg._wide_scan(md, 2, heads)
+    monkeypatch.setenv(fg.SCAN_ROWS_ENV, "0")
+    md.num_generations = threshold
+    assert not fg._wide_scan(md, 4, heads)
+
+
+def test_floodgate_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(fg.SCAN_ROWS_ENV, raising=False)
+    md = SimpleNamespace(is_cuda_graph=True, num_generations=32)
+    indexer = SimpleNamespace(
+        use_fp4=False,
+        compress_ratio=1,
+        head_dim=128,
+        n_heads=32,
+        top_k=SimpleNamespace(needs_gvr_prior=False),
+    )
+    assert fg._indexer_applies(indexer, md, 4)
+    assert not FloodgateScanRunner.default_pair_rows(48, 4, 4, 8)
+    assert FloodgateScanRunner.default_pair_rows(64, 4, 4, 8)
+    for heads, n in [(0, 1), (48, 1), (8, 1), (64, 5)]:
+        indexer.n_heads = heads
+        assert not fg._indexer_applies(indexer, md, n)
+    assert fg._list_cap(SimpleNamespace(max_seq_len=2049), 2048) == 2176
+    assert fg._list_cap(SimpleNamespace(max_seq_len=32768), 2049) == 8320
+
+
+def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the serial forward and direct runner with one plan per metadata step."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import fp8_shift, scan_fp8
+
+    monkeypatch.delenv(fg.SCAN_PLAN_ENV, raising=False)
+    monkeypatch.setenv(fg.SCAN_ROWS_ENV, "4")
+    monkeypatch.setenv(fg.PAIR_ROWS_ENV, "1")
+    monkeypatch.setenv(fg.STRIDE_ENV, "8")
+    monkeypatch.setattr(fg, "_buffers", {})
+    monkeypatch.setattr(FloodgateScanRunner, "_max_clusters", 76)
+    planner = Mock(return_value=torch.empty((76, 164), dtype=torch.int32, device="cpu"))
+    monkeypatch.setattr(scan_fp8, "scan_plan", planner)
+    scan = Mock()
+    monkeypatch.setattr(FloodgateScanRunner, "run", scan)
+    monkeypatch.setattr(VarlenSparseMlaDecodeRunner, "run", Mock())
+    rows, heads = 4, 48
+    q = torch.empty(rows, heads, 192, device="cpu", dtype=torch.bfloat16)
+    out = q.new_empty(rows, heads, 128)
+    iq = q.new_empty(rows, 32, 128, dtype=torch.float8_e4m3fn)
+    iw = q.new_empty(rows, 32, dtype=torch.float16)
+    rescale = Mock(return_value=(iq, iw))
+    monkeypatch.setattr(fp8_shift, "rescale_fp8_tokens", rescale)
+    table = q.new_zeros((1, 64), dtype=torch.int32)
+    manager = SimpleNamespace(
+        tokens_per_block=64,
+        max_seq_len=4096,
+        get_primary_pool_page_index_params=lambda _: (1, 0),
+        get_indexer_k_cache_buffers=lambda _: q.new_empty(1, 64, 1, 132, dtype=torch.uint8),
+    )
+    md = SimpleNamespace(
+        num_seqs=1,
+        num_generations=1,
+        num_contexts=0,
+        num_ctx_tokens=0,
+        kv_cache_manager=manager,
+        kv_lens_cuda=table.new_full((1,), 4096),
+        indexer_k_cache_block_offsets=table,
+        _cached_block_table_gen=table,
+        _cached_pool_view=iq.new_empty(1, 576),
+        _ensure_pool_view_cached=lambda: None,
+    )
+    cache = fg._scan_plan_cache(md)
+    assert cache == {}
+
+    def rope(*args: object) -> None:
+        assert planner.call_count == 1 and len(cache) == 1
+
+    mqa = SimpleNamespace(
+        indexer=SimpleNamespace(layer_idx=0, index_topk=2048, n_heads=32),
+        get_local_layer_idx=lambda _: 0,
+        mla_rope_generation=rope,
+    )
+    mla = SimpleNamespace(
+        mqa=mqa,
+        num_heads_tp=heads,
+        num_heads_tp_cp=heads,
+        qk_head_dim=192,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        kv_lora_rank=512,
+        v_head_dim=128,
+        softmax_scale=1.0,
+        k_b_proj_trans=q,
+        _locality_domain_k_b_proj_trans_shards=None,
+        _bmm_bf16_out=Mock(),
+        _absorption_v_up_override=lambda *_: True,
+        aux_stream=None,
+        ln_events=(None, None),
+    )
+    intermediates = (iq, None, None, iw, None)
+    for layer in range(2):
+        mqa.indexer.layer_idx = layer
+        fg.forward_generation(mla, q, q, q, md, out, indexer_intermediates=intermediates)
+        assert scan.call_args.kwargs["scan_plan_cache"] is cache
+        assert not scan.call_args.kwargs["pair_rows"]
+        assert rescale.call_count == layer + 1 and not rescale.call_args.kwargs["pdl"]
+        assert rescale.call_args.kwargs["clear"] is scan.call_args.kwargs["states"]
+        assert scan.call_args.args[3] is iq and scan.call_args.args[4] is iw
+        # Use the actual runner's key with the exact inputs forwarded to K1.
+        FloodgateScanRunner.plan_scan(cache, scan.call_args.args[8], rows, table, 64, rows, rows)
+    assert planner.call_count == 1
+    md._floodgate_step = None
+    assert fg._scan_plan_cache(md) == {} and fg._scan_plan_cache(md) is not cache
+    monkeypatch.setenv(fg.SCAN_PLAN_ENV, "0")
+    assert fg._scan_plan_cache(md) is None
+    fg.run(mla, md, intermediates, iq.new_empty(rows, heads, 576))
+    assert scan.call_args.kwargs["scan_plan_cache"] is None
+    assert rescale.call_count == 3
+
+
 def test_opt_in_disabled_by_default(monkeypatch):
     """Floodgate must be opt-in and disabled by default."""
     monkeypatch.delenv(fg.FLOODGATE_ENV, raising=False)
@@ -362,6 +501,8 @@ def test_opt_in_disabled_by_default(monkeypatch):
         (128, 64, 64, 4, 8192, False),
         (64, 32, 4, 1, 8192, False),
         (64, 32, 16, 4, 8192, True),
+        pytest.param(64, 32, 8, 4, 32768, True, id="gm3_8x32k"),
+        pytest.param(64, 32, 64, 4, 8192, True, id="gm3_64x8k"),
         # Kimi-K3.1-Pro (96H DEP8 and 48H TP2 with 32 indexer heads)
         (96, 32, 8, 1, 8192, False),
         (48, 32, 8, 1, 8192, False),
@@ -386,12 +527,15 @@ def test_floodgate_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair_
 
     threshold = fg.WIDE_SCAN_TOKENS_32 if idx_heads <= 32 else fg.WIDE_SCAN_TOKENS_64
     scan_rows = rpr if (rpr == 4 and num_reqs * ctx >= threshold) else 0
+    paired_split = pair_rows and num_reqs == 8
+    paired_multi_wave = pair_rows and num_reqs == 64
     FloodgateScanRunner.run(
         inp["q"], inp["kv_pool"], inp["idx_bt"], inp["iq"], inp["iw"], None, inp["idx_kv"],
         inp["idx_bt"], inp["kv_lens"], out, inp["scale"], k_cap, lists=lists, states=states,
         sample_stride=stride, topk=topk, rows_per_request=rpr, states_cleared=True, pdl=True,
         sample_z=0.5, row_cluster_pairs=0, pair_rows=pair_rows, scan_rows=scan_rows,
         scan_only=True, umma_ptx=True, split_combine_defer=False,
+        scan_plan_cache={} if paired_split or paired_multi_wave else None,
     )
     att_sr = FloodgateScanRunner.scan_query_rows(rpr, scan_rows, stride)
     sel = fg.FloodgateSelection(
@@ -425,6 +569,19 @@ def test_floodgate_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair_
     )
     torch.cuda.synchronize()
 
+    if paired_split and VarlenSparseMlaDecodeRunner.cta_pairs() == 76:
+        config = VarlenSparseMlaDecodeRunner.switches
+        assert scan_rows == 0 and att_sr == 2
+        assert config["pair_rows"] and config["split_combine"]
+        assert not (config["sc_helpers"] or config["sc_defer"] or config["split_combine_tmem"])
+    if paired_multi_wave and VarlenSparseMlaDecodeRunner.cta_pairs() == 76:
+        config = VarlenSparseMlaDecodeRunner.switches
+        assert config["pair_rows"] and config["num_heads"] == 128
+        assert config["k_cap"] == 8192 and config["pair_mask_fold"]
+        assert config["kv_inplace"] and config["kv_stages"] == 5
+        assert config["q_first"] and not config["q_by_k_loader"]
+        assert not (config["stream_k"] or config["sk_kept"] or config["split_combine"])
+
     cnts = sel.contiguous_kept_counts()
     assert cnts.is_contiguous() and cnts.shape == (rows,) and cnts.dtype == torch.int32
     active = cnts[::2] if pair_rows else cnts
@@ -433,13 +590,13 @@ def test_floodgate_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair_
         assert torch.equal(active, inp["kv_lens"][::2] if pair_rows else inp["kv_lens"])
 
     # Verify accuracy against PyTorch FP32 reference over the exact variable-length selection lists
-    check_rows = min(rows, 16)
+    # Exercise the second wave of paired work, including the last two pool lists.
+    check = slice(-16, None) if paired_multi_wave else slice(rows if paired_split else 16)
     ref = _reference_sparse_mla(
-        inp["q"][:check_rows], inp["kv_pool"], lists[:check_rows], cnts[:check_rows], inp["scale"],
-        pair_rows=pair_rows,
+        inp["q"][check], inp["kv_pool"], lists[check], cnts[check], inp["scale"], pair_rows=pair_rows
     )
     cos = torch.nn.functional.cosine_similarity(
-        out[:check_rows].float().reshape(-1), ref.reshape(-1), dim=0
+        out[check].float().reshape(-1), ref.reshape(-1), dim=0
     ).item()
     assert cos > 0.999, f"Floodgate MLA cosine too low: {cos}"
 
@@ -538,3 +695,252 @@ def test_floodgate_kimi_k31_cuda_graph(heads):
     g.replay()
     torch.cuda.synchronize()
     assert torch.allclose(out_lat.float(), eager_lat.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("pdl", [False, True])
+@pytest.mark.parametrize("heads", [96, 128])
+def test_floodgate_helper_epochs(heads: int, pdl: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reuse both counter pairs twice and guard the physical padding beyond the last row."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+
+    for knob in (
+        "SC_HELPERS",
+        "ATTEND_HELPERS",
+        "SC_LEAN",
+        "SC_HELPER_GROUP",
+        "SPLIT_KV",
+        "KV_INPLACE",
+    ):
+        monkeypatch.delenv("TRTLLM_FLOODGATE_" + knob, raising=False)
+    device = torch.device("cuda:0")
+    # Include rows on both sides of the jump from three to four tiles per split.
+    kept = [2048, 2049, 2176, 2177] if pdl else [1536, 1537, 2304, 2305]
+    counts = torch.tensor(kept, dtype=torch.int32, device=device)
+    tiles = (counts + 127) // 128
+    per_split = (tiles + 5) // 6
+    live = (tiles + per_split - 1) // per_split
+    expected = live + ((live * live) << 16)
+    rows, cap = counts.numel(), 8192
+    runner = VarlenSparseMlaDecodeRunner
+    if runner.cta_pairs() < 48:
+        pytest.skip("Four rows need 48 clusters for the tiny-batch split policy")
+    inp = _make_decode_inputs(rows, 1, 4096, heads, 32, device=device)
+    lists, states = FloodgateScanRunner.scratch(rows, cap, device)
+    lists.copy_(torch.arange(cap, dtype=torch.int32, device=device).expand(rows, -1))
+    states.zero_()
+    states[:, 0] = counts
+    storage = torch.full((rows * heads + 32, 512), -123, device=device, dtype=torch.bfloat16)
+    out = storage[:-32].view(rows, heads, 512)
+
+    # The five layers share immutable indices but have different queries and KV payloads.
+    for epoch in range(5):
+        q = (torch.randn(rows, heads, 576, device=device) * 0.25).to(torch.float8_e4m3fn)
+        kv = inp["kv_pool"].view(torch.uint8).roll(epoch, 0).view(torch.float8_e4m3fn)
+        out.fill_(torch.nan)
+        runner.run(
+            q,
+            kv,
+            inp["idx_bt"],
+            inp["iq"],
+            inp["iw"],
+            None,
+            inp["idx_kv"],
+            inp["idx_bt"],
+            inp["kv_lens"],
+            out,
+            inp["scale"],
+            cap,
+            lists=lists,
+            states=states,
+            attend_only=True,
+            pdl=pdl,
+            attend_epoch=epoch,
+            attend_q_early=epoch == 0,
+            umma_ptx=True,
+        )
+        assert runner.switches["sc_helpers"]
+        assert runner.switches["sc_helper_group"] == 6
+        assert not runner.switches["kv_inplace"]
+        assert runner.switches["shared_list_early"] == (pdl and epoch > 0)
+        assert (storage[-32:] == -123).all()
+        current, alternate = (18, 13) if epoch % 2 == 0 else (13, 18)
+        assert not states[:, alternate : alternate + 2].any()
+        assert torch.equal(states[:, current : current + 2], expected[:, None].expand(-1, 2))
+        ref = _reference_sparse_mla(q, kv, lists, counts, inp["scale"])
+        cosine = torch.nn.functional.cosine_similarity(out.float().flatten(1), ref.flatten(1))
+        assert (cosine > 0.999).all()
+
+
+def test_floodgate_48h_mtp_unpaired() -> None:
+    """Both runners must keep independent lists for 48-head MTP queries."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+
+    inp = _make_decode_inputs(1, 4, 4096, 48, 32)
+    out = inp["q"].new_empty((4, 48, 512), dtype=torch.bfloat16)
+    args = (
+        inp["q"],
+        inp["kv_pool"],
+        inp["idx_bt"],
+        inp["iq"],
+        inp["iw"],
+        None,
+        inp["idx_kv"],
+        inp["idx_bt"],
+        inp["kv_lens"],
+        out,
+        inp["scale"],
+        8192,
+    )
+    lists, states = FloodgateScanRunner.run(*args, rows_per_request=4, scan_rows=4, sample_z=0.5)
+    counts = states[:, 0]
+    assert ((counts > 0) & (counts <= 4096)).all()
+    VarlenSparseMlaDecodeRunner.run(
+        *args,
+        lists=lists,
+        states=states,
+        rows_per_request=4,
+        scan_rows=4,
+        attend_only=True,
+    )
+    assert not VarlenSparseMlaDecodeRunner.switches["pair_rows"]
+    ref = _reference_sparse_mla(inp["q"], inp["kv_pool"], lists, counts, inp["scale"])
+    cosine = torch.nn.functional.cosine_similarity(out.float().flatten(1), ref.flatten(1))
+    assert (cosine > 0.999).all()
+
+
+@pytest.mark.parametrize(
+    "rows,ctx,segments",
+    [(1, 32768, 1), (32, 32768, 2), (128, 8192, 3)],
+    ids=["d1x32k", "d32x32k", "d128x8k"],
+)
+def test_floodgate_short_list(
+    rows: int, ctx: int, segments: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compare every state word and every ID in reservation order, including negative gates."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(127)
+    page, cap = 64, 8192
+    clusters = min(FloodgateScanRunner.cta_pairs(), 76)
+    if clusters <= 64:
+        pytest.skip("The multi-row cases need slices shorter than 64 steps to cross row boundaries")
+    pages, steps = ctx // page, ctx // 256
+    total = rows * steps
+    bounds = [i * total // clusters for i in range(clusters + 1)]
+    assert (
+        max((hi - 1) // steps - lo // steps + 1 for lo, hi in zip(bounds, bounds[1:])) == segments
+    )
+    assert max(hi - lo for lo, hi in zip(bounds, bounds[1:])) <= 64
+    idx_bt = torch.arange(rows * pages, dtype=torch.int32, device=device).view(rows, pages)
+    mla_bt = idx_bt.flip(1)
+    lengths = idx_bt.new_full((rows,), ctx - 3)
+    iq = (
+        torch.randint(-1, 2, (rows, 64, 128), generator=gen, device=device)
+        .float()
+        .to(torch.float8_e4m3fn)
+    )
+    iw = torch.full((rows, 64), -0.25, dtype=torch.float16, device=device)
+    iw[1::2].neg_()
+    packed = torch.empty(rows * pages, page * 132, dtype=torch.uint8, device=device)
+    keys = torch.randint(
+        -2, 3, (rows * pages, page * 128), dtype=torch.int8, generator=gen, device=device
+    )
+    packed[:, : page * 128] = keys.half().to(torch.float8_e4m3fn).view(torch.uint8)
+    packed[:, page * 128 :].view(torch.float32).fill_(1)
+    idx_kv = packed.view(-1, page, 1, 132)
+    # Scan-only uses the shape of Q and the pool. Neither payload is read.
+    q = iq.new_empty(rows, 128, 576)
+    pool = q.new_empty(1, 576)
+    out = q.new_empty((rows, 128, 512), dtype=torch.bfloat16)
+    monkeypatch.setenv("TRTLLM_FLOODGATE_LOCAL_SCORES", "1")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_LIST_GATES", str(int(ctx == 8192)))
+    monkeypatch.setenv("TRTLLM_FLOODGATE_DIST_GATES", "0")
+    cache = {}
+
+    def scan(short: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        monkeypatch.setenv("TRTLLM_FLOODGATE_SHORT_LIST", str(int(short)))
+        lists, states = FloodgateScanRunner.scratch(rows, cap, device)
+        lists.fill_(-1)
+        FloodgateScanRunner.run(
+            q,
+            pool,
+            mla_bt,
+            iq,
+            iw,
+            None,
+            idx_kv,
+            idx_bt,
+            lengths,
+            out,
+            1.0,
+            cap,
+            lists=lists,
+            states=states,
+            sample_z=0.5,
+            scan_plan_cache=cache,
+            max_clusters=clusters,
+            mla_block_scale=2,
+            mla_block_offset=1,
+        )
+        counts = states[:, 0]
+        assert ((counts > 0) & (counts <= cap)).all()
+        assert not states[:, 1].any()
+        assert (states[::2, 4] & 0x8000).all()
+        valid = torch.arange(cap, device=device)[None, :] < counts[:, None]
+        assert (lists[~valid] == -1).all()
+        # Atomic reservations race across CTAs. Stable grouping removes only that
+        # permutation and preserves the exact emission order within each CTA.
+        block = (lists // page - 1) // 2
+        key = (pages - 1 - block % pages) * page + lists % page
+        step = block // pages * steps + key // 256
+        cluster = ((step + 1) * clusters - 1) // total
+        owner = (2 * cluster + key // 128 % 2).masked_fill(~valid, 2 * clusters)
+        return states, lists.gather(1, owner.argsort(dim=1, stable=True))
+
+    general_state, general_ids = scan(False)
+    short_state, short_ids = scan(True)
+    assert torch.equal(short_state, general_state)
+    assert torch.equal(short_ids, general_ids)
+
+
+@pytest.mark.parametrize("ctx", [512, 16384])
+def test_floodgate_short_list_clipping(ctx: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Overflow a two-step or 64-step reservation without writing beyond capacity."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+
+    monkeypatch.setenv("TRTLLM_FLOODGATE_SHORT_LIST", "1")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_LOCAL_SCORES", "1")
+    inp = _make_decode_inputs(1, 1, ctx, 128, 64)
+    inp["iw"].zero_()
+    out = inp["q"].new_empty((1, 128, 512), dtype=torch.bfloat16)
+    cap = 128
+    storage = inp["idx_bt"].new_full((1, ctx), -1)
+    _, states = FloodgateScanRunner.scratch(1, cap, storage.device)
+    FloodgateScanRunner.run(
+        inp["q"],
+        inp["kv_pool"],
+        inp["idx_bt"],
+        inp["iq"],
+        inp["iw"],
+        None,
+        inp["idx_kv"],
+        inp["idx_bt"],
+        inp["kv_lens"],
+        out,
+        inp["scale"],
+        cap,
+        lists=storage[:, :cap],
+        states=states,
+        max_clusters=1,
+        sample_z=0.5,
+    )
+    assert states[0, 0] == ctx
+    assert (storage[:, cap:] == -1).all()
+    first = storage[0, 0] - 7
+    assert first == 0 or first == 128
+    assert torch.equal(storage[0, :cap], first + (torch.arange(cap, device=storage.device) ^ 7))

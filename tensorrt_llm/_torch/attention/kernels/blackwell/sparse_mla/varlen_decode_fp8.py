@@ -3732,9 +3732,9 @@ __all__ = ["VarlenSparseMlaDecodeRunner"]
 
 _LATENT, _ROPE = 512, 64
 STATE_WORDS = 288
+SC_TINY_SPLITS = 6
 SC_HELPERS_MIN_IDLE = 16
 SC_HELPERS_MAX_TASKS_PER_CTA = 12
-SC_HELPER_GROUP = 8
 PAIR_MAX_SPLITS = 8
 
 
@@ -3989,7 +3989,8 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         stream_k: bool, sk_kept: bool, sk_share_regs: bool,
         kv_inplace: bool, kv_stages: int, umma_ptx: bool, rope_carry: bool, k_v_first: bool,
         one_softmax: bool, q_by_k_loader: bool, q_first: bool, pdl: bool, attend_q_early: bool,
-        split_combine: bool, split_combine_tmem: bool, sc_lean: bool, sc_defer: bool,
+        shared_list_early: bool, split_combine: bool, split_combine_tmem: bool,
+        sc_lean: bool, sc_defer: bool,
         sc_helpers: bool, sc_helper_group: int, sc_compact: bool,
     ) -> None:  # fmt: skip
         assert kv_stages in (4, 5)
@@ -4027,11 +4028,17 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         self.sk_min_share = self.sk_plan_max(topk, pair_rows, self.list_cap // tile)
         self.q_by_k_loader, self.q_first = q_by_k_loader, q_first
         self.attend_q_early = attend_q_early
+        self.shared_list_early = shared_list_early
 
         self.launch_reg_num = 65536 // self.threads_per_cta // 8 * 8
-        self.qk_warp_reg_num = self.other_reg_num if self.q_by_k_loader else 64
-        compute_regs = 8 * self.softmax_reg_num + 4 * self.correction_reg_num
-        assert compute_regs + 3 * self.other_reg_num + self.qk_warp_reg_num <= 2048
+        # Each SM partition hosts two softmax warps, one correction warp and one
+        # producer. A blocked register increase prevents the TMEM barrier from completing.
+        compute_regs = 2 * self.softmax_reg_num + self.correction_reg_num
+        producer_budget = 4 * self.launch_reg_num - compute_regs
+        self.qk_warp_reg_num = (
+            self.other_reg_num if self.q_by_k_loader or producer_budget < 64 else 64
+        )
+        assert max(self.other_reg_num, self.qk_warp_reg_num) <= producer_budget
 
         self.split_combine, self.split_combine_tmem = split_combine, split_combine_tmem
         self.sc_lean, self.sc_defer, self.sc_compact = sc_lean, sc_defer, sc_compact
@@ -4113,7 +4120,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                 rows, blk_coord, tile_sched, split_kv, cache_seqs
             )
             row = blk_coord[2] * self.attn_mult
-            total = self._row_total(rows, blk_coord[2])
+            total = self._unit_total(rows, blk_coord[2])
             list_addr = self._list_addr(p.lists_base, row)
             pos = k_index * tile_n + (1 - cta) * self.half_tile + lane
             r0 = self._list_entry(list_addr, pos, total)
@@ -4158,7 +4165,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
 
     @cute.jit
     def _pool_row(self, e: Int32) -> Int32:
-        """Strip pair membership bits at the point of use, preserving the -1 padding value."""
+        """Strip pair membership bits, preserving the -1 padding value."""
         if cutlass.const_expr(self.pair_rows):
             neg = Int32(0) - (e >> 31 & Int32(1))
             e = e & (Int32(self.PAIR_ROW_MASK) | neg)
@@ -4344,10 +4351,11 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         return state
 
     @cute.jit
-    def _load_keys(self, kv, row, k_index, k_tile_count, state, next_row) -> pipeline.PipelineState:
-        """Pipeline KV pool index loads two iterations ahead of the copies."""
+    def _key_entries(
+        self, kv: SimpleNamespace, row: Int32, k_index: Int32, total: Int32
+    ) -> tuple[Int32, Int32, Int32, Int32]:
+        """Read the first two tiles, keeping pair membership bits until the copy."""
         lane = cute.arch.lane_idx()
-        total = self._row_total(kv, row)
         list_addr = self._list_addr(kv.lists_base, row * self.attn_mult)
         p = k_index * self.mma_qk_tiler[1] + kv.cta * self.half_tile + lane
         r0 = self._list_entry_any(list_addr, p)
@@ -4359,6 +4367,23 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         r1 = self._mask_entry(r1, p - self.mma_qk_tiler[1] + 32, total)
         n0 = self._mask_entry(n0, p, total)
         n1 = self._mask_entry(n1, p + 32, total)
+        return r0, r1, n0, n1
+
+    @cute.jit
+    def _load_keys(
+        self,
+        kv: SimpleNamespace,
+        row: Int32,
+        k_index: Int32,
+        k_tile_count: Int32,
+        entries: tuple,
+        state: pipeline.PipelineState,
+        next_row: Int32,
+    ) -> pipeline.PipelineState:
+        """Pipeline KV pool index loads two iterations ahead of the copies."""
+        total, r0, r1, n0, n1 = entries
+        list_addr = self._list_addr(kv.lists_base, row * self.attn_mult)
+        p = (k_index + 1) * self.mma_qk_tiler[1] + kv.cta * self.half_tile + cute.arch.lane_idx()
         initial_count = k_tile_count
         while k_tile_count > 0:
             p = p + self.mma_qk_tiler[1]
@@ -4366,9 +4391,11 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             if k_tile_count > 2:
                 m0 = self._list_entry(list_addr, p, total)
                 m1 = self._list_entry(list_addr, p + 32, total)
+            # Decoding the lookahead entries here would stall this copy on their global loads.
             state = self._load_k_tile(kv, state, (self._pool_row(r0), self._pool_row(r1)))
-            if k_tile_count == cutlass.min(initial_count, self.Q_PREFETCH_TILES):
-                self._prefetch_q(kv, next_row)
+            if cutlass.const_expr(not self.split_combine):
+                if k_tile_count == cutlass.min(initial_count, self.Q_PREFETCH_TILES):
+                    self._prefetch_q(kv, next_row)
             k_tile_count -= 1
             r0, r1, n0, n1 = n0, n1, m0, m1
         return state
@@ -4402,8 +4429,16 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         return cutlass.min(ldg_cg(state), Int32(self.list_cap))
 
     @cute.jit
+    def _unit_total(self, rows: SimpleNamespace, row: Int32) -> Int32:
+        if cutlass.const_expr(self.sc_helpers):
+            return rows.total
+        return self._row_total(rows, row)
+
+    @cute.jit
     def _tile_range(self, rows, coord, sched, split_kv, cache_seqs) -> tuple[Int32, Int32]:
-        """Let the final stream-K piece absorb any tiles beyond the planned count."""
+        """Publish padded lengths for the reducer and return the live tile range."""
+        if cutlass.const_expr(self.sc_helpers):
+            return self._split_range(self._tile_count(rows.total), coord[3], split_kv)
         row = coord[2]
         n = Int32(0)
         if cute.arch.lane_idx() == 0:
@@ -4417,8 +4452,13 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             return sched.off, cute.arch.make_warp_uniform(cutlass.max(end - sched.off, 0))
         if cute.arch.lane_idx() == 0 and coord[3] == 0:
             cache_seqs[row] = n * self.mma_qk_tiler[1]
+        return self._split_range(n, coord[3], split_kv)
+
+    @cute.jit
+    def _split_range(self, n: Int32, split: Int32, split_kv: Int32) -> tuple[Int32, Int32]:
+        """Return the live split range without publishing lengths to the reducer."""
         per = (n + split_kv - 1) // split_kv
-        start = coord[3] * per
+        start = split * per
         return start, cutlass.max(cutlass.min(n, start + per) - start, 0)
 
     def _take_regs(self, n):
@@ -5025,8 +5065,9 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         arrived_addr = state + (self.SC_ARRIVED_WORD + cta) * 4
         gen_addr = state + (self.SC_GEN_WORD + cta) * 4
         gen0 = Int32(0)
-        if tidx == 0:
-            gen0 = ld_relaxed_gpu(gen_addr)
+        if cutlass.const_expr(not self.sc_helpers and not self.sc_defer):
+            if tidx == 0:
+                gen0 = ld_relaxed_gpu(gen_addr)
         row_sum = self._sum_halves(p, row_sum)
         ws_o = p.mAccO.iterator.toint()
         ws_lse = epi.mAccLSE.iterator.toint()
@@ -5051,7 +5092,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             return self._combine_two(
                 p, o_state, ws_o, ws_lse, slot0, head, scale, lse, arrived_addr, gen_addr, gen0
             )
-        if cutlass.const_expr(self.sc_lean):
+        if cutlass.const_expr(self.sc_lean and not self.sc_helpers):
             for iter_n in cutlass.range(self.iterations_pv_n, unroll=1):
                 self._write_partial(p, o_state, iter_n, ws_o, slot, scale, active)
                 o_state.advance()
@@ -5153,7 +5194,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
 
         Each arriving split adds one to the low half of its counter and the live
         split count to the high half. The high half equals the square of the low
-        half when all splits have arrived. The first iteration has masked I/O.
+        half when all splits have arrived.
         """
         ws_o, ws_lse, out = mAccO.iterator.toint(), mAccLSE.iterator.toint(), mO.iterator.toint()
         half_heads, cols = self.cta_heads, self.thread_cols
@@ -5165,9 +5206,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         per_row = parities * dchunks * groups
         lane = cute.arch.lane_idx()
 
-        for task in cutlass.range(warp - n_warps, batch * per_row, n_warps, unroll=1):
-            valid_task = Int32(task >= 0)
-            t = cutlass.max(task, 0)
+        for t in cutlass.range(warp, batch * per_row, n_warps, unroll=1):
             row = t // per_row
             cta = t // (dchunks * groups) % parities
             kd = t // groups % dchunks
@@ -5179,17 +5218,15 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             state = self._state_addr(rows.states_base, row * self.attn_mult)
             count_addr = state + (rows.sc_word + cta) * 4
             live = Int32(0)
-            if valid_task != 0:
-                done = Int32(0)
-                while done == 0:
-                    v = ld_acquire_gpu(count_addr)
-                    n = v & Int32(65535)
-                    if n != 0 and v >> 16 == n * n:
-                        done = Int32(1)
-                        live = n
-                    else:
-                        nanosleep(Int32(32))
-
+            done = Int32(0)
+            while done == 0:
+                v = ld_acquire_gpu(count_addr)
+                n = v & Int32(65535)
+                if n != 0 and v >> 16 == n * n:
+                    done = Int32(1)
+                    live = n
+                else:
+                    nanosleep(Int32(32))
             slot0 = row * split_kv
             lse_base = ws_lse + Int64(slot0 * 128 + cta * half_heads + head) * 4
             o_base = ws_o + ((Int64(slot0) * 2 + cta) * chunks + k * nthr + tid) * 32
@@ -5201,7 +5238,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             acc.fill(0.0)
             lmax = neg_inf
             total = Float32(0.0)
-            for g in cutlass.range(0, cutlass.max(live, 1 - valid_task), group, unroll=1):
+            for g in cutlass.range(0, live, group, unroll=1):
                 gl = lse_base + Int64(g) * lse_step
                 go = o_base + Int64(g) * o_step
                 lses = []
@@ -5237,9 +5274,10 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                 inv = cute.arch.rcp_approx(total)
             o = [acc[e] * inv for e in range(16)]
 
-            index = (Int64(row) * self.num_heads + cta * half_heads + head) * self.latent_dim + d
+            logical_head = cta * half_heads + head
+            index = (Int64(row) * self.num_heads + logical_head) * self.latent_dim + d
             words = [self._pack_out2(o[2 * e], o[2 * e + 1]) for e in range(8)]
-            st_global_v8_b32_if(out + index * 2, words, valid_task)
+            st_global_v8_b32_if(out + index * 2, words, Int32(logical_head < self.num_heads))
 
     @cute.jit
     def _pack_out2(self, lo: Float32, hi: Float32) -> Int32:
@@ -5530,7 +5568,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                 storage.tmem_holding_buf,
                 is_two_cta=self.use_2cta_instrs,
             )
-        # Lengths are available at launch. Counts and lists depend on the producer.
+        # Stream-K can plan from lengths before the selecting layer publishes its lists.
         if cutlass.const_expr(self.stream_k and not self.sk_kept):
             if warp_idx == self.load_tma_k_warp_id:
                 clusters_k = cute.arch.grid_dim()[0] // 2
@@ -5551,8 +5589,26 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                 if cute.arch.lane_idx() == 0:
                     for i in cutlass.range_constexpr(5):
                         rows.sk_pre[8 + i] = pre[i]
-        cute.arch.barrier()
+        # Helper launches have one work unit per active CTA and no shared plan.
+        # The TMEM users synchronize separately at wait_for_alloc().
+        if cutlass.const_expr(not self.sc_helpers):
+            cute.arch.barrier()
 
+        # A shared layer reuses the selection, but its Q and KV still depend on RoPE.
+        first_start, first_count = Int32(0), Int32(0)
+        first_entries = (Int32(0),) * 5
+        if cutlass.const_expr(self.shared_list_early):
+            if warp_idx == self.load_tma_k_warp_id:
+                first_sched = self._attn_scheduler(params, rows)
+                first_tile = first_sched.get_current_work()
+                if first_tile.is_valid_tile:
+                    row, split = first_tile.tile_idx[2:4]
+                    total = self._row_total(kv, row)
+                    first_start, first_count = self._split_range(
+                        self._tile_count(total), split, split_kv
+                    )
+                    if first_count > 0:
+                        first_entries = (total, *self._key_entries(kv, row, first_start, total))
         if cutlass.const_expr(self.pdl):
             if cutlass.const_expr(self.attend_q_early):
                 if warp_idx == self.mma_qk_warp_id:
@@ -5561,14 +5617,24 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                         state = make_state(Producer, self.load_q_stage)
                         self._issue_unit_q(first_tile.tile_idx, query, state)
             cute.arch.griddepcontrol_wait()
-            if cutlass.const_expr(self.sc_helpers):
-                # Clear the other epoch's pair of counters for the next shared layer.
-                if bidx == cute.arch.grid_dim()[0] - 1 and warp_idx == 0:
-                    other = self.SC_HELPER_WORD + self.SC_HELPER_ALT_WORD - rows.sc_word
-                    for r in cutlass.range(cute.arch.lane_idx(), mStates.shape[0], 32):
-                        zero = Int32(0)
-                        st_global_i32(self._state_addr(rows.states_base, r) + other * 4, zero)
-                        st_global_i32(self._state_addr(rows.states_base, r) + (other + 1) * 4, zero)
+        if cutlass.const_expr(self.sc_helpers):
+            # All active splits fit in one wave, so a warp handles at most one
+            # row. Reuse its count for the split bounds, masking and epilogue.
+            work = self._attn_scheduler(params, rows).get_current_work()
+            helper_total = first_entries[0]
+            read_count = work.is_valid_tile
+            if cutlass.const_expr(self.shared_list_early):
+                read_count = read_count & (warp_idx != self.load_tma_k_warp_id)
+            if read_count:
+                helper_total = self._row_total(rows, work.tile_idx[2])
+            rows = SimpleNamespace(**vars(rows), total=cute.arch.make_warp_uniform(helper_total))
+            # Clear the other epoch's pair of counters for the next shared layer.
+            if bidx == cute.arch.grid_dim()[0] - 1 and warp_idx == 0:
+                other = self.SC_HELPER_WORD + self.SC_HELPER_ALT_WORD - rows.sc_word
+                for r in cutlass.range(cute.arch.lane_idx(), mStates.shape[0], 32):
+                    zero = Int32(0)
+                    st_global_i32(self._state_addr(rows.states_base, r) + other * 4, zero)
+                    st_global_i32(self._state_addr(rows.states_base, r) + (other + 1) * 4, zero)
         cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(self.stream_k and self.sk_kept):
             if warp_idx == self.load_tma_k_warp_id:
@@ -5588,22 +5654,36 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                 q_write = make_state(Producer, self.load_q_stage)
             sched = self._attn_scheduler(params, rows)
             tile = sched.get_current_work()
-            # Look one unit ahead so the K loader can prefetch the next Q.
-            ahead = self._attn_scheduler(params, rows)
-            ahead.advance_to_next_work()
+            # Split-combine fits in one wave, so there is no next Q to prefetch.
+            if cutlass.const_expr(not self.split_combine):
+                ahead = self._attn_scheduler(params, rows)
+                ahead.advance_to_next_work()
+            prefetched = Int32(self.shared_list_early)
             while tile.is_valid_tile:
-                nxt = ahead.get_current_work()
                 next_row = Int32(-1)
-                if nxt.is_valid_tile:
-                    next_row = nxt.tile_idx[2]
-                start, count = self._tile_range(rows, tile.tile_idx, sched, split_kv, cache_seqs)
+                if cutlass.const_expr(not self.split_combine):
+                    nxt = ahead.get_current_work()
+                    if nxt.is_valid_tile:
+                        next_row = nxt.tile_idx[2]
+                start, count = first_start, first_count
+                if prefetched == 0:
+                    start, count = self._tile_range(
+                        rows, tile.tile_idx, sched, split_kv, cache_seqs
+                    )
                 if count > 0:
                     if cutlass.const_expr(self.q_by_k_loader):
                         self._issue_unit_q(tile.tile_idx, query, q_write)
                         q_write.advance()
-                    k_write = self._load_keys(kv, tile.tile_idx[2], start, count, k_write, next_row)
+                    row = tile.tile_idx[2]
+                    entries = first_entries
+                    if prefetched == 0:
+                        total = self._unit_total(rows, row)
+                        entries = (total, *self._key_entries(kv, row, start, total))
+                    k_write = self._load_keys(kv, row, start, count, entries, k_write, next_row)
+                prefetched = Int32(0)
                 sched.advance_to_next_work()
-                ahead.advance_to_next_work()
+                if cutlass.const_expr(not self.split_combine):
+                    ahead.advance_to_next_work()
                 tile = sched.get_current_work()
             if cutlass.const_expr(self.q_by_k_loader):
                 load_q_pipeline.producer_tail(q_write)
@@ -5742,7 +5822,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                 coord = tile.tile_idx
                 start, count = self._tile_range(rows, coord, sched, split_kv, cache_seqs)
                 if count > 0:
-                    total = self._row_total(rows, coord[2])
+                    total = self._unit_total(rows, coord[2])
                     keys = self._tile_count(total) * self.mma_qk_tiler[1]
                     if cutlass.const_expr(self.stream_k):
                         keys = (start + count) * self.mma_qk_tiler[1]
@@ -5792,7 +5872,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                         blk_coord=coord, split_kv=split_kv, sched=sched, sk_share=share,
                         states_base=rows.states_base, sc_word=rows.sc_word,
                         smem_exchange=epilogue_exchange, mAccO=mAccO, mO=mO,
-                        K=self._tile_count(self._row_total(rows, coord[2])) * self.mma_qk_tiler[1],
+                        K=self._tile_count(self._unit_total(rows, coord[2])) * self.mma_qk_tiler[1],
                         kv_bounds=None, q_begin=Int32(0), L=self.latent_dim,
                         H=self.get_valid_q_rows(coord[1]), tmem_ptr=tmem_ptr, tidx=tidx,
                         tiled_mma_pv=tiled_mma_pv, p_cor_pipeline=p_cor_pipeline,
@@ -5873,7 +5953,7 @@ class VarlenSparseMlaDecodeRunner:
         lists: torch.Tensor | None = None, states: torch.Tensor | None = None, *,
         sample_stride: int = 0, topk: int = 2048, split_kv: int | None = None,
         workspace: torch.Tensor | None = None, max_clusters: int | None = None,
-        reg_nums: tuple = (144, 152, 48), stream_k: bool | None = None,
+        reg_nums: tuple | None = None, stream_k: bool | None = None,
         rows_per_request: int = 1, scan_rows: int = 0, attend_only: bool = False,
         rescale_threshold: float = 4.0, p_exp_offset: float = 4.0,
         pair_rows: bool | None = None, kv_inplace: bool | None = None,
@@ -5913,12 +5993,19 @@ class VarlenSparseMlaDecodeRunner:
         if sample_stride and not scan_rows:
             group_rows = 2 if rows_per_request % 2 == 0 else rows_per_request
         assert rows_per_request % group_rows == 0
-        can_pair = group_rows in (2, 4) and 2 * h <= 128
+        can_pair = group_rows in (2, 4) and h == 64
         pair_rows = can_pair if pair_rows is None else pair_rows
         assert not pair_rows or can_pair
         ta, ha = (t // 2, 2 * h) if pair_rows else (t, h)
         real_topk, topk = topk, plan_keys or topk
         n_tiles = (plan_keys or k_cap) // 128 * (2 if pair_rows else 1)
+
+        if split_kv is None:
+            mode = os.environ.get("TRTLLM_FLOODGATE_SPLIT_KV", "auto")
+            if mode != "auto":
+                split_kv = int(mode)
+                if not 1 <= split_kv <= 32:
+                    raise ValueError("TRTLLM_FLOODGATE_SPLIT_KV must be auto or between 1 and 32")
 
         # Stream-K balances incomplete waves when the cuts add no extra work units.
         kernel_cls = VarlenSparseMlaDecodeFP8
@@ -5951,22 +6038,18 @@ class VarlenSparseMlaDecodeRunner:
 
         split_combine_64 = _enabled(split_combine_64, "SC_64")
         combine_heads = ha > 64 or (bool(split_combine_64) and ha == 64)
+        auto_splits = split_kv is None
         if stream_k:
             split_kv = 1
         elif split_kv is None:
-            split_kv = _split_count(ta, ha, n_tiles, max_clusters, pair_rows, combine_heads)
+            # Estimate live tiles at 9/8 of top-k. The row count still bounds every gather.
+            split_tiles = n_tiles
+            if plan_keys is None and not pair_rows and combine_heads:
+                split_tiles = min(n_tiles, (9 * real_topk + 1023) // 1024)
+            split_kv = _split_count(ta, ha, split_tiles, max_clusters, pair_rows, combine_heads)
         assert p_exp_offset >= 0 and p_exp_offset + rescale_threshold <= math.log2(448), (
             "P up to 2 ** (p_exp_offset + rescale_threshold) must fit FP8"
         )
-        kv_inplace = _enabled(kv_inplace, "KV_INPLACE", n_tiles > 2 * split_kv)
-        if umma_ptx is None:
-            umma_ptx = kv_inplace or not (
-                h == 128 and (rows_per_request == 1 and 2 <= split_kv <= 3 or ta >= 512)
-            )
-        kv_inplace = kv_inplace and bool(umma_ptx)
-        if kv_stages is None:
-            mode = os.environ.get("TRTLLM_FLOODGATE_KV_STAGES", "auto")
-            kv_stages = (5 if split_kv == 1 else 4) if mode == "auto" else int(mode)
         fits_wave = ta * split_kv <= max_clusters
         can_combine = combine_heads and fits_wave and 1 < split_kv <= kernel_cls.SC_MAX_SPLITS
         split_combine = can_combine and (split_combine is None or bool(split_combine))
@@ -5975,28 +6058,52 @@ class VarlenSparseMlaDecodeRunner:
         defer = split_combine_defer and lean and not tmem
         compact = tmem and _enabled(split_combine_compact, "SC_COMPACT")
 
-        idle_ctas = 2 * max_clusters - 2 * ta * split_kv
+        # Fewer partials leave more idle CTAs to merge them. Preserve explicit split
+        # counts and the original schedule whenever helpers cannot run.
+        helper_splits = min(split_kv, SC_TINY_SPLITS) if auto_splits and ta <= 4 else split_kv
+        idle_ctas = 2 * (max_clusters - ta * helper_splits)
         helper_tasks = ta * (2 if ha > 64 else 1) * (_LATENT // 16) * 2
         enough_idle = helper_tasks <= SC_HELPERS_MAX_TASKS_PER_CTA * idle_ctas
         helpers = (
-            attend_epoch > 0
-            and lean
+            lean
             and not (defer or tmem)
             and idle_ctas >= SC_HELPERS_MIN_IDLE
             and _enabled(attend_helpers, "ATTEND_HELPERS")
             and _enabled(split_combine_helpers, "SC_HELPERS", enough_idle)
         )
+        if helpers:
+            split_kv = helper_splits
+        if reg_nums is None:
+            # Correction warps need extra registers when they also merge the partials.
+            correction_regs = 152
+            if split_combine and not (helpers or defer):
+                correction_regs = 160 if tmem else 168
+            reg_nums = (144, correction_regs, 48)
+        inplace_default = n_tiles > 2 * split_kv and not (helpers and ta <= 4)
+        kv_inplace = _enabled(kv_inplace, "KV_INPLACE", inplace_default)
+        if umma_ptx is None:
+            umma_ptx = kv_inplace or not (
+                h == 128 and (rows_per_request == 1 and 2 <= split_kv <= 3 or ta >= 512)
+            )
+        kv_inplace = kv_inplace and bool(umma_ptx)
+        if kv_stages is None:
+            mode = os.environ.get("TRTLLM_FLOODGATE_KV_STAGES", "auto")
+            kv_stages = (5 if split_kv == 1 else 4) if mode == "auto" else int(mode)
+
         # Epoch parity is dynamic so subsequent shared layers reuse the compiled kernel.
         words = (kernel_cls.SC_HELPER_WORD, kernel_cls.SC_HELPER_ALT_WORD)
         helper_word = words[attend_epoch % 2]
         if sc_helper_group is None:
-            default = SC_HELPER_GROUP if split_kv <= SC_HELPER_GROUP else kernel_cls.SC_MAX_SPLITS
+            default = min(split_kv, kernel_cls.SC_MAX_SPLITS)
             sc_helper_group = int(os.environ.get("TRTLLM_FLOODGATE_SC_HELPER_GROUP") or default)
         sc_helper_group = min(max(sc_helper_group, 1), kernel_cls.SC_MAX_SPLITS)
 
         q_by_k_loader = group_rows == 4 and not (pair_rows or stream_k) and ta <= 2 * max_clusters
         q_first = split_kv == 1 and not (stream_k or q_by_k_loader) and _enabled(q_first, "Q_FIRST")
-        attend_q_early = bool(attend_q_early) and pdl and not sk_kept and not q_by_k_loader
+        shared_list_early = pdl and attend_epoch > 0 and not stream_k
+        attend_q_early = (
+            bool(attend_q_early) and pdl and attend_epoch == 0 and not sk_kept and not q_by_k_loader
+        )
         rope_ring = kv_inplace and kv_stages == 5
         pair_mask_fold = pair_rows and _enabled(pair_mask_fold, "PAIR_MASK_FOLD")
         config = dict(
@@ -6010,7 +6117,8 @@ class VarlenSparseMlaDecodeRunner:
             k_v_first=rope_ring and _enabled(k_v_first, "K_V_FIRST", False),
             one_softmax=_enabled(one_softmax, "ONE_SOFTMAX", False),
             q_by_k_loader=q_by_k_loader, q_first=q_first, pdl=pdl, attend_q_early=attend_q_early,
-            split_combine=split_combine, split_combine_tmem=tmem,
+            shared_list_early=shared_list_early, split_combine=split_combine,
+            split_combine_tmem=tmem,
             sc_lean=lean, sc_defer=defer, sc_compact=compact,
             sc_helpers=helpers, sc_helper_group=sc_helper_group,
         )  # fmt: skip
