@@ -718,7 +718,7 @@ def test_floodgate_helper_epochs(heads: int, pdl: bool, monkeypatch: pytest.Monk
     kept = [2048, 2049, 2176, 2177] if pdl else [1536, 1537, 2304, 2305]
     counts = torch.tensor(kept, dtype=torch.int32, device=device)
     tiles = (counts + 127) // 128
-    per_split = (tiles + 5) // 6
+    per_split = (tiles + 8) // 9
     live = (tiles + per_split - 1) // per_split
     expected = live + ((live * live) << 16)
     rows, cap = counts.numel(), 8192
@@ -760,7 +760,7 @@ def test_floodgate_helper_epochs(heads: int, pdl: bool, monkeypatch: pytest.Monk
             umma_ptx=True,
         )
         assert runner.switches["sc_helpers"]
-        assert runner.switches["sc_helper_group"] == 6
+        assert runner.switches["sc_helper_group"] == 9
         assert not runner.switches["kv_inplace"]
         assert runner.switches["shared_list_early"] == (pdl and epoch > 0)
         assert (storage[-32:] == -123).all()
