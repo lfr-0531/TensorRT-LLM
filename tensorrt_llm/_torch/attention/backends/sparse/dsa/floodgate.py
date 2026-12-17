@@ -127,17 +127,24 @@ def _wide_scan(md, rows_per_request: int, index_heads: Optional[int] = None) -> 
     return int(lens[md.num_contexts : md.num_seqs].sum()) >= thresh
 
 
-def _step_applies(mla, md) -> bool:
-    if not enabled() or md is None or not getattr(md, "is_generation_only", False):
-        return False
-    manager = getattr(md, "kv_cache_manager", None)
-    heads = getattr(mla, "num_heads_tp", 0)
+def _step_applies(mla, md, num_gen_tokens: int) -> bool:
+    from tensorrt_llm._utils import get_sm_version
+
+    mqa = mla.mqa
+    heads = mla.num_heads_tp_cp
     return (
-        manager is not None
-        and getattr(manager, "dtype", None) == torch.float8_e4m3fn
-        and getattr(mla, "mapping", None) is not None
-        and mla.mapping.cp_size == 1
-        and mla.k_b_proj_trans.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        enabled()
+        and get_sm_version() in (100, 103)
+        and getattr(mqa, "has_fp8_kv_cache", False)
+        and not getattr(mqa, "has_fp4_kv_cache", False)
+        and mla.kv_cache_dtype != "fp8_ds_mla"
+        and not getattr(mla, "apply_rotary_emb", False)
+        and not getattr(mla, "_helix_v_up_before_exchange", False)
+        and getattr(getattr(mla, "mapping", None), "cp_size", 1) == 1
+        and (
+            getattr(mla, "k_b_proj_trans", None) is None
+            or mla.k_b_proj_trans.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        )
         and (
             getattr(mla, "v_b_proj", None) is None
             or mla.v_b_proj.dtype in (torch.bfloat16, torch.float8_e4m3fn)
@@ -149,35 +156,41 @@ def _step_applies(mla, md) -> bool:
         and not getattr(md, "in_mtp_draft_loop", False)
         and not getattr(md, "skip_indexer_for_gen_reqs", False)
         and md.num_generations > 0
-        and getattr(mla, "mqa", None) is not None
-        and mla.mqa.support_fused_rope()
-        and mla.mqa.get_local_layer_idx(md) is not None
+        and num_gen_tokens % md.num_generations == 0
+        and md.kv_cache_manager.tokens_per_block in (32, 64)
     )
 
 
-def _indexer_applies(indexer, indexer_intermediates) -> bool:
+def _indexer_applies(indexer) -> bool:
     return (
-        indexer is not None
-        and indexer_intermediates is not None
-        and not indexer.use_fp4
-        and not getattr(indexer, "_indexer_bf16", False)
+        not indexer.use_fp4
+        and indexer.compress_ratio == 1
         and indexer.head_dim == 128
-        and indexer.n_heads in (32, 64)
-        and getattr(indexer, "compress_ratio", 1) == 1
+        and indexer.n_heads % 4 == 0
+        and indexer.n_heads <= 128
+        and not indexer.top_k.needs_gvr_prior
     )
 
 
-def applies(mla, attn_metadata, rows: int, indexer_intermediates) -> bool:
-    if not _step_applies(mla, attn_metadata):
-        return False
+def applies(mla, attn_metadata, num_gen_tokens: int, indexer_intermediates=None) -> bool:
+    """Whether ``mla`` runs this decode step via Floodgate Unfused V2."""
     md = attn_metadata
-    if rows <= 0 or rows % md.num_generations != 0:
-        return False
     indexer = getattr(mla.mqa, "indexer", None)
+    st = getattr(md, "_floodgate_step", None)
     if indexer is None:
-        sel = _step_state(md).selection
-        return sel is not None and sel.rows == rows
-    return _indexer_applies(indexer, indexer_intermediates)
+        group = getattr(st, "selection", None) if st is not None else None
+        if group is None:
+            return False
+        assert _step_applies(mla, md, num_gen_tokens)
+        return True
+    ok = (
+        indexer_intermediates is not None
+        and _step_applies(mla, md, num_gen_tokens)
+        and _indexer_applies(indexer)
+    )
+    if not ok and st is not None:
+        st.selection = None
+    return ok
 
 
 def _scratch(rows: int, device: torch.device, cap: int) -> Tuple[torch.Tensor, torch.Tensor]:
