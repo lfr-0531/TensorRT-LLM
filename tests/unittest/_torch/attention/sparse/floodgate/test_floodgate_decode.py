@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU unit tests for Floodgate Unfused V2 sparse decode (Kernel 1 scan_only + Kernel 2 attend_only)."""
+"""GPU unit tests for Floodgate sparse decode (Kernel 1 scan_only + Kernel 2 attend_only)."""
 
 import math
 from types import SimpleNamespace
@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.dsa import floodgate_unfused_v2 as fgv2
-from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import V2ScanRunner
+from tensorrt_llm._torch.attention.backends.sparse.dsa import floodgate as fg
+from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import FloodgateScanRunner
 from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import rescale_fp8_tokens
 from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.varlen_decode_fp8 import (
     VarlenSparseMlaDecodeRunner,
@@ -160,7 +160,7 @@ def _reference_v2_scan(
     ],
 )
 @pytest.mark.parametrize("local_scores", [False, True], ids=["global", "local"])
-def test_v2_scan_matches_fp32(
+def test_floodgate_scan_matches_fp32(
     lengths: tuple[int, ...],
     rpr: int,
     idx_heads: int,
@@ -222,18 +222,18 @@ def test_v2_scan_matches_fp32(
     packed = idx_kv.flatten(1)
     packed[:, : page * 128] = keys.float().to(torch.float8_e4m3fn).view(torch.uint8).flatten(1)
     packed[:, page * 128 :] = scales.view(torch.uint8)
-    lists, states = V2ScanRunner.scratch(rows, cap, device)
+    lists, states = FloodgateScanRunner.scratch(rows, cap, device)
     monkeypatch.setenv("TRTLLM_FLOODGATE_LOCAL_SCORES", "1" if local_scores else "0")
     monkeypatch.setenv("TRTLLM_FLOODGATE_SCAN_STAGES", "6")
     monkeypatch.setenv("TRTLLM_FLOODGATE_SCAN_RING_EXTRA", "0")
     monkeypatch.setenv("TRTLLM_FLOODGATE_SCAN_GROUPS", str(groups))
-    stored = V2ScanRunner.scores_buffer(rows, cap, device, 8, 16)[:, :cap]
+    stored = FloodgateScanRunner.scores_buffer(rows, cap, device, 8, 16)[:, :cap]
 
     def scan() -> None:
         cache = {} if planned else None
         if cache is not None:
-            V2ScanRunner.plan_scan(cache, ctx_lens, rows, idx_bt, page, rpr, rpr, 8, clusters)
-        V2ScanRunner.run(
+            FloodgateScanRunner.plan_scan(cache, ctx_lens, rows, idx_bt, page, rpr, rpr, 8, clusters)
+        FloodgateScanRunner.run(
             q,
             kv_pool,
             mla_bt,
@@ -332,23 +332,23 @@ def test_v2_scan_matches_fp32(
 
 def test_wide_scan_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify the four-query dispatch with the live request lengths on the host."""
-    monkeypatch.delenv(fgv2.SCAN_ROWS_ENV, raising=False)
+    monkeypatch.delenv(fg.SCAN_ROWS_ENV, raising=False)
     lens = torch.full((8,), 32768, dtype=torch.int32, device="cpu")
     md = SimpleNamespace(kv_lens_runtime=lens, num_contexts=0, num_seqs=8)
-    assert fgv2._wide_scan(md, 4, 64)
-    assert not fgv2._wide_scan(md, 4, 32)
+    assert fg._wide_scan(md, 4, 64)
+    assert not fg._wide_scan(md, 4, 32)
     lens.fill_(25000)
-    assert fgv2._wide_scan(md, 4, 64)
+    assert fg._wide_scan(md, 4, 64)
     lens[0] -= 1
-    assert not fgv2._wide_scan(md, 4, 64)
+    assert not fg._wide_scan(md, 4, 64)
 
 
 def test_opt_in_disabled_by_default(monkeypatch):
-    """Floodgate Unfused V2 must be opt-in and disabled by default."""
-    monkeypatch.delenv(fgv2.UNFUSED_V2_ENV, raising=False)
-    assert not fgv2.enabled()
-    monkeypatch.setenv(fgv2.UNFUSED_V2_ENV, "1")
-    assert fgv2.enabled()
+    """Floodgate must be opt-in and disabled by default."""
+    monkeypatch.delenv(fg.FLOODGATE_ENV, raising=False)
+    assert not fg.enabled()
+    monkeypatch.setenv(fg.FLOODGATE_ENV, "1")
+    assert fg.enabled()
 
 
 @pytest.mark.parametrize(
@@ -369,7 +369,7 @@ def test_opt_in_disabled_by_default(monkeypatch):
         (128, 64, 4, 1, 1024, False),
     ],
 )
-def test_unfused_v2_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair_rows):
+def test_floodgate_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair_rows):
     """Kernel 1 (scan_only) + Kernel 2 (attend_only) match PyTorch variable-K sparse MLA."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("Blackwell SM100+ required")
@@ -380,21 +380,21 @@ def test_unfused_v2_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair
     k_cap = 8192
     topk = 2048
     stride = 8
-    lists, states = V2ScanRunner.scratch(rows, k_cap, device)
+    lists, states = FloodgateScanRunner.scratch(rows, k_cap, device)
     states.zero_()
     out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
 
-    threshold = fgv2.WIDE_SCAN_TOKENS_32 if idx_heads <= 32 else fgv2.WIDE_SCAN_TOKENS_64
+    threshold = fg.WIDE_SCAN_TOKENS_32 if idx_heads <= 32 else fg.WIDE_SCAN_TOKENS_64
     scan_rows = rpr if (rpr == 4 and num_reqs * ctx >= threshold) else 0
-    V2ScanRunner.run(
+    FloodgateScanRunner.run(
         inp["q"], inp["kv_pool"], inp["idx_bt"], inp["iq"], inp["iw"], None, inp["idx_kv"],
         inp["idx_bt"], inp["kv_lens"], out, inp["scale"], k_cap, lists=lists, states=states,
         sample_stride=stride, topk=topk, rows_per_request=rpr, states_cleared=True, pdl=True,
         sample_z=0.5, row_cluster_pairs=0, pair_rows=pair_rows, scan_rows=scan_rows,
         scan_only=True, umma_ptx=True, split_combine_defer=False,
     )
-    att_sr = V2ScanRunner.scan_query_rows(rpr, scan_rows, stride)
-    sel = fgv2.FloodgateSelection(
+    att_sr = FloodgateScanRunner.scan_query_rows(rpr, scan_rows, stride)
+    sel = fg.FloodgateSelection(
         topk_indices_global=lists,
         kept_counts_view=states[:rows, 0],
         pool_ptr=inp["kv_pool"].data_ptr(),
@@ -441,10 +441,10 @@ def test_unfused_v2_matches_reference(heads, idx_heads, num_reqs, rpr, ctx, pair
     cos = torch.nn.functional.cosine_similarity(
         out[:check_rows].float().reshape(-1), ref.reshape(-1), dim=0
     ).item()
-    assert cos > 0.999, f"Unfused V2 MLA cosine too low: {cos}"
+    assert cos > 0.999, f"Floodgate MLA cosine too low: {cos}"
 
 
-def test_unfused_v2_cuda_graph_capture_and_replay():
+def test_floodgate_cuda_graph_capture_and_replay():
     """Verify two-kernel (scan_only + attend_only) CUDA Graph capture and replay."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("Blackwell SM100+ required")
@@ -454,12 +454,12 @@ def test_unfused_v2_cuda_graph_capture_and_replay():
     inp = _make_decode_inputs(num_reqs, 1, ctx, heads, idx_heads, seed=77, device=device)
     rows = inp["rows"]
     k_cap = 8192
-    lists, states = V2ScanRunner.scratch(rows, k_cap, device)
+    lists, states = FloodgateScanRunner.scratch(rows, k_cap, device)
     out_lat = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
 
     def _step():
         states.zero_()
-        V2ScanRunner.run(
+        FloodgateScanRunner.run(
             inp["q"], inp["kv_pool"], inp["idx_bt"], inp["iq"], inp["iw"], None, inp["idx_kv"],
             inp["idx_bt"], inp["kv_lens"], out_lat, inp["scale"], k_cap, lists=lists, states=states,
             sample_stride=8, topk=2048, rows_per_request=1, states_cleared=True, pdl=True,
@@ -481,7 +481,7 @@ def test_unfused_v2_cuda_graph_capture_and_replay():
     cos = torch.nn.functional.cosine_similarity(
         eager_lat.float().reshape(-1), ref_lat.reshape(-1), dim=0
     ).item()
-    assert cos > 0.999, f"Unfused V2 CUDA Graph cosine too low: {cos}"
+    assert cos > 0.999, f"Floodgate CUDA Graph cosine too low: {cos}"
 
     out_lat.zero_()
     g = torch.cuda.CUDAGraph()
@@ -493,72 +493,21 @@ def test_unfused_v2_cuda_graph_capture_and_replay():
 
 
 @pytest.mark.parametrize("heads", [96, 48])
-def test_unfused_v2_kimi_k31_nope_prep_and_cuda_graph(heads):
-    """Verify Kimi-K3.1-Pro (96H DEP8 / 48H TP2): NoPE indexer prep + two-kernel CUDA Graph."""
+def test_floodgate_kimi_k31_cuda_graph(heads):
+    """Verify Kimi-K3.1-Pro (96H DEP / 48H TP2): two-kernel decode and CUDA Graph capture/replay."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("Blackwell SM100+ required")
 
-    from tensorrt_llm._torch.attention.backends.sparse.dsa import floodgate_indexer_prep as fgprep
-
     device = torch.device("cuda:0")
-    rows, idx_heads, hidden, nope, tpb = 8, 32, 7168, 128, 64
-    gen = torch.Generator(device=device).manual_seed(900 + heads)
-
-    # 1) Position-free indexer prep (rope_dim=0, rotary_emb=None, position_ids=None) + NoPE MLA rope
-    hidden_states = torch.randn(rows, hidden, dtype=torch.bfloat16, device=device, generator=gen)
-    w_fused = torch.randn(128 + idx_heads, hidden, dtype=torch.float32, device=device, generator=gen) * 0.05
-    q_proj = torch.randn(rows, idx_heads * 128, dtype=torch.bfloat16, device=device, generator=gen) * 0.2
-    ln_w = torch.randn(128, dtype=torch.bfloat16, device=device, generator=gen)
-    ln_b = torch.randn(128, dtype=torch.bfloat16, device=device, generator=gen)
-    indexer = SimpleNamespace(
-        use_fp4=False,
-        _indexer_bf16=False,
-        head_dim=128,
-        rope_dim=0,
-        rotary_emb=None,
-        n_heads=idx_heads,
-        _fused_wk_wp_weight=w_fused,
-        k_norm=SimpleNamespace(weight=ln_w, bias=ln_b, variance_epsilon=1e-6),
-        weight_scale_factor=1.0 / (idx_heads**0.5),
-        layer_idx=0,
-    )
-    mla_q = torch.randn(rows, heads * (nope + 64), dtype=torch.bfloat16, device=device, generator=gen) * 0.2
-    latent = torch.randn(rows, 576, dtype=torch.bfloat16, device=device, generator=gen) * 0.2
-    cos_sin = torch.zeros(128, 128, dtype=torch.float32, device=device)
-    cos_sin[:, 0::2] = 1.0  # Kimi-K3.1 identity NoPE table
-    kv_lens = torch.full((rows,), 10, dtype=torch.int32, device=device)
-    bt = torch.arange(rows, dtype=torch.int32, device=device).view(rows, 1)
-    pool = torch.zeros(rows * tpb, 576, dtype=torch.uint8, device=device)
-    quant_q = torch.zeros(rows, heads, 576, dtype=torch.uint8, device=device)
-    rope_ns = SimpleNamespace(
-        mla_q=mla_q, latent=latent, cos_sin=cos_sin, kv_lens=kv_lens, block_table=bt,
-        pool=pool, block_scale=1, block_offset=0, tokens_per_block=tpb, quant_q=quant_q,
-        rows=rows, n=1,
-    )
-    part, splits = fgprep.wkwp_partials(hidden_states, w_fused)
-    q_fp8, k_fp8, k_scale, weights, q_scale = fgprep.prep(
-        indexer, part, splits, q_proj, None, states=None, k_cache=None, rope=rope_ns
-    )
-    torch.cuda.synchronize()
-    q_ref = q_proj.view(rows, idx_heads, 128).float()
-    q_amax = q_ref.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
-    q_ref_scale = torch.pow(2.0, torch.ceil(torch.log2(q_amax / 448.0)))
-    assert torch.allclose(q_scale, q_ref_scale, rtol=0, atol=0)
-    assert torch.equal(
-        q_fp8.view(torch.uint8), (q_ref / q_ref_scale).to(torch.float8_e4m3fn).view(torch.uint8)
-    )
-    expected_qpe = mla_q.view(rows, heads, nope + 64)[..., nope:].to(torch.float8_e4m3fn)
-    assert torch.equal(quant_q[..., 512:], expected_qpe.view(torch.uint8))
-
-    # 2) Pure two-kernel decode + CUDA Graph for Kimi heads (96 / 48) without v_absorb
+    rows, idx_heads = 8, 32
     inp = _make_decode_inputs(rows, 1, 8192, heads, idx_heads, seed=800 + heads, device=device)
     k_cap = 8192
-    lists, states = V2ScanRunner.scratch(rows, k_cap, device)
+    lists, states = FloodgateScanRunner.scratch(rows, k_cap, device)
     out_lat = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
 
     def _step():
         states.zero_()
-        V2ScanRunner.run(
+        FloodgateScanRunner.run(
             inp["q"], inp["kv_pool"], inp["idx_bt"], inp["iq"], inp["iw"], None, inp["idx_kv"],
             inp["idx_bt"], inp["kv_lens"], out_lat, inp["scale"], k_cap, lists=lists, states=states,
             sample_stride=8, topk=2048, rows_per_request=1, states_cleared=True, pdl=True,

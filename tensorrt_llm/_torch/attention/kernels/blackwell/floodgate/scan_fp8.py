@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Floodgate V2 sampled FP8 indexer scan on Blackwell.
+"""Floodgate sampled FP8 indexer scan on Blackwell.
 
 Each two-CTA cluster scans a contiguous slice of the batch, one 128-key
 tile per CTA per step. Warp 9 stages paged keys, scales, queries and weights.
@@ -38,18 +38,10 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from ..sparse_mla.cp_async import bulk_prefetch_l2, cp_async_4, cp_async_16_zfill
 from ..sparse_mla.umma_issue import umma_2cta_f8
 from .ptx_math import _asm, add_f16x2, fma_f16x2, max_f16x2, pack_f16x2, unpack_f16x2
-from .rope_quant_append import (
-    bf16_hi,
-    bf16_lo,
-    cvt_e4m3x4,
-    ld_global_v4,
-    rope_pair_bf16,
-    st_global_v2,
-)
 from .scan_plan import PLAN_BLOCK_IDS, PLAN_BLOCKS, scan_plan
 from .tma_scan_step import tma_scan_step
 
-__all__ = ["V2ScanRunner", "default_list_gates"]
+__all__ = ["FloodgateScanRunner", "default_list_gates"]
 L2_EVICT_FIRST = 1364590687093260288
 L2_EVICT_NORMAL = 1152921504606846976
 STATE_WORDS = 32 + 256
@@ -2337,70 +2329,9 @@ class _V2Scan:
             for b in range(self.ROPE_PREP if self.cfg.rope_qkv else 0)
         ]
 
-    @cute.jit
-    def _rope_store(self, scan: SimpleNamespace, rope: SimpleNamespace, it, w, nr):
-        """Convert rope / KV vector ``it`` (bf16 words ``w``) to 8 e4m3 bytes and store them
-        (unless it is past the last one, ``nr``)."""
-        row_bytes = self.latent_dim + self.rope_dim
-        q0 = cvt_e4m3x4(bf16_lo(w[0]), bf16_hi(w[0]), bf16_lo(w[1]), bf16_hi(w[1]))
-        q1 = cvt_e4m3x4(bf16_lo(w[2]), bf16_hi(w[2]), bf16_lo(w[3]), bf16_hi(w[3]))
-        if it.v >= self.latent_dim // 8:
-            r = [
-                rope_pair_bf16(bf16_lo(w[e]), bf16_hi(w[e]), it.cs[e][0], it.cs[e][1])
-                for e in range(4)
-            ]
-            q0 = cvt_e4m3x4(bf16_lo(r[0]), bf16_hi(r[0]), bf16_lo(r[1]), bf16_hi(r[1]))
-            q1 = cvt_e4m3x4(bf16_lo(r[2]), bf16_hi(r[2]), bf16_lo(r[3]), bf16_hi(r[3]))
-        dst = rope.q + Int64(it.g) * row_bytes + it.v * 8
-        if it.kv:
-            pool_row = Int64(it.blk) * self.cfg.page_size + it.pos % self.cfg.page_size
-            dst = rope.kv + pool_row * row_bytes + it.v * 8
-        if it.j < nr:
-            st_global_v2(dst, q0, q1)
 
-    @cute.jit
-    def _rope_src(self, rope: SimpleNamespace, it) -> Int64:
-        """Address of rope / KV vector ``it``'s 8 bf16 inputs."""
-        heads = self.cfg.num_heads
-        head = it.g - it.tok * heads
-        src = rope.qpe + (Int64(it.tok) * rope.qpe_st + Int64(head) * rope.qpe_sh + it.d0) * 2
-        if it.kv:
-            src = rope.lat + Int64(it.tok) * rope.lat_st * 2 + it.v * 16
-        return src
 
-    @cute.jit
-    def _rope_latent_loads(self, rope: SimpleNamespace, i, stride, nl):
-        """The bf16 words of query-latent vectors ``i + b stride`` (``b < ROPE_BATCH``; zeros
-        past the last one, ``nl``)."""
-        row_bytes = self.latent_dim + self.rope_dim
-        lat_vecs = self.latent_dim // 8
-        ws = []
-        for b in cutlass.range_constexpr(self.ROPE_BATCH):
-            jl = i + b * stride
-            g = jl // lat_vecs + rope.tok0 * (self.cfg.num_heads)
-            ws.append(
-                ld_v4_if(
-                    rope.fq + (Int64(g) * row_bytes + jl % lat_vecs * 8) * 2,
-                    Int32(jl < nl),
-                )
-            )
-        return ws
 
-    @cute.jit
-    def _rope_latent_stores(self, rope: SimpleNamespace, i, stride, nl, ws):
-        """Store :meth:`_rope_latent_loads`' vectors as e4m3 (those past ``nl`` not)."""
-        row_bytes = self.latent_dim + self.rope_dim
-        lat_vecs = self.latent_dim // 8
-        for b in cutlass.range_constexpr(self.ROPE_BATCH):
-            jl = i + b * stride
-            g = jl // lat_vecs + rope.tok0 * (self.cfg.num_heads)
-            w = ws[b]
-            if jl < nl:
-                st_global_v2(
-                    rope.q + Int64(g) * row_bytes + jl % lat_vecs * 8,
-                    cvt_e4m3x4(bf16_lo(w[0]), bf16_hi(w[0]), bf16_lo(w[1]), bf16_hi(w[1])),
-                    cvt_e4m3x4(bf16_lo(w[2]), bf16_hi(w[2]), bf16_lo(w[3]), bf16_hi(w[3])),
-                )
 
     @cute.jit
     def _rope_work(self, scan: SimpleNamespace, rope: SimpleNamespace, k: Int32, prep):
@@ -2413,9 +2344,9 @@ class _V2Scan:
         t = rope.base + k
         stride = rope.stride
         ws = [ld_v4_if(self._rope_src(rope, it), Int32(it.j < nr)) for it in prep]
-        if cutlass.const_expr(self.cfg.rope_latent):
+        if cutlass.const_expr(False):
             lw = self._rope_latent_loads(rope, t, stride, nl)
-        if cutlass.const_expr(self.cfg.rope_qkv):
+        if cutlass.const_expr(False):
             for b in cutlass.range_constexpr(self.ROPE_PREP):
                 self._rope_store(scan, rope, prep[b], ws[b], nr)
             jr = t + self.ROPE_PREP * stride
@@ -2423,7 +2354,7 @@ class _V2Scan:
                 it = self._rope_vec(scan, rope, jr, nr)
                 self._rope_store(scan, rope, it, ld_global_v4(self._rope_src(rope, it)), nr)
                 jr = jr + stride
-        if cutlass.const_expr(self.cfg.rope_latent):
+        if cutlass.const_expr(False):
             self._rope_latent_stores(rope, t, stride, nl, lw)
             i = t + self.ROPE_BATCH * stride
             while i < nl:
@@ -2894,7 +2825,7 @@ def _option(key: str, default: int, allowed: tuple[int, ...] | None = None) -> i
     return value
 
 
-class V2ScanRunner:
+class FloodgateScanRunner:
     """Compile and cache sampled V2 scan kernels and graph-stable score buffers."""
 
     default_list_gates = staticmethod(default_list_gates)

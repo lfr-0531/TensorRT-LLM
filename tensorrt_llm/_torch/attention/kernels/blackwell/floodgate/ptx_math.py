@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Minimal inline PTX helpers (fp16x2 arithmetic, cache-global loads, fp32 bit casts) used by
-the Floodgate Unfused V2 Blackwell decode kernels."""
+the Floodgate Blackwell decode kernels."""
 
 from typing import Tuple
 

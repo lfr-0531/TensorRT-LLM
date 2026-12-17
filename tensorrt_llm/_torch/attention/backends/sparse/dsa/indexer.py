@@ -7,7 +7,6 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import torch
@@ -46,7 +45,6 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..params import get_indexer_mqa_logits_elem_budget, use_self_sampling_gvr
-from . import floodgate_indexer_prep
 from .kernels import deterministic_indexer_projection
 from .params import DSAParams
 from .throwaway_topk import (
@@ -1603,10 +1601,6 @@ class Indexer(nn.Module):
         """
         if metadata.kv_cache_manager is None or metadata.slot_mapping_fp8 is None:
             return
-        fg = getattr(metadata, "_floodgate_step", None)
-        if fg is not None and fg.k_cached_layer == self.layer_idx:
-            fg.k_cached_layer = -1
-            return
 
         k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
 
@@ -2674,11 +2668,7 @@ class Indexer(nn.Module):
             return F.linear(_to_float(hidden_states), self._fused_wk_wp_weight)
 
     def pre_indexer_proj(
-        self,
-        qr: torch.Tensor,
-        hidden_states: torch.Tensor,
-        position_ids: torch.Tensor,
-        floodgate_step: Optional[SimpleNamespace] = None,
+        self, qr: torch.Tensor, hidden_states: torch.Tensor, position_ids: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Pure token-wise projections (CUDA-graph-capturable).
 
@@ -2705,15 +2695,6 @@ class Indexer(nn.Module):
             hidden_states_bf = hidden_states.unquantized_hidden_states
         else:
             hidden_states_bf = hidden_states
-        if floodgate_indexer_prep.applies(self, hidden_states_bf, qr, floodgate_step):
-            return floodgate_indexer_prep.pre_indexer_proj(
-                self, qr, hidden_states_bf, position_ids, floodgate_step
-            )
-        st = getattr(floodgate_step, "step_state", None)
-        if st is not None:
-            st.rescaled = None
-            st.k_cached_layer = -1
-            st.prep_rope = None
         fused_out = self._project_k_and_weights(hidden_states_bf)
         indexer_k, weights = fused_out.split([self.head_dim, self.n_heads], dim=-1)
         # Cast indexer_k back to model dtype for downstream ops (k_norm, RoPE,

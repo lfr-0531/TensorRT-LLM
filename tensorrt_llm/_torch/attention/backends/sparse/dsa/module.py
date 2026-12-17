@@ -21,7 +21,7 @@ from tensorrt_llm.logger import logger
 
 from ..hooks import MLASparseHooks, register_mla_sparse_hooks
 from ..mixed_precision_high_rows import store_mixed_precision_high_rows
-from . import floodgate_indexer_prep, floodgate_unfused_v2
+from . import floodgate
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSABackendForwardArgs
 
@@ -140,16 +140,10 @@ def forward_generation_sparse_attn(
     indexer_intermediates: Optional[List[torch.Tensor]] = None,
 ) -> torch.Tensor:
     if get_sm_version() >= 100:
-        if floodgate_unfused_v2.applies(self, attn_metadata, q.shape[0], indexer_intermediates):
-            return floodgate_unfused_v2.forward_generation(
-                self,
-                q,
-                compressed_kv,
-                k_pe,
-                attn_metadata,
-                output,
-                position_ids=position_ids,
-                latent_cache=latent_cache,
+        if floodgate.applies(self, attn_metadata, q.shape[0], indexer_intermediates):
+            return floodgate.forward_generation(
+                self, q, compressed_kv, k_pe, attn_metadata, output,
+                position_ids=position_ids, latent_cache=latent_cache,
                 indexer_intermediates=indexer_intermediates,
             )
         return self.forward_absorption_generation(
@@ -313,12 +307,7 @@ def forward_dsa_proj(
     # as a 5th element so the FP4 dispatch can forward it to the kernel;
     # the FP8 path ignores it in _forward_dsa_attn.
     q_fp8, k_fp8, k_scale, weights, q_scale = self.mqa.indexer.pre_indexer_proj(
-        qr,
-        hidden_states,
-        position_ids,
-        floodgate_step=floodgate_indexer_prep.step_inputs(
-            self, attn_metadata, qr.shape[0], q, latent_cache
-        ),
+        qr, hidden_states, position_ids
     )
 
     return [
@@ -643,7 +632,7 @@ class DSAHooks(MLASparseHooks):
 
     def initialize(self, mla: MLA) -> None:
         initialize_sparse_attn(mla, self.short_seq_mha_threshold)
-        floodgate_unfused_v2.register_layer(mla)
+        floodgate.register_layer(mla)
         self.need_dense_mha = (
             self.need_dense_mha and mla.mapping.cp_size == 1 and mla.mqa.support_fused_rope()
         )
