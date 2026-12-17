@@ -173,7 +173,7 @@ def _indexer_applies(indexer) -> bool:
 
 
 def applies(mla, attn_metadata, num_gen_tokens: int, indexer_intermediates=None) -> bool:
-    """Whether ``mla`` runs this decode step via Floodgate Unfused V2."""
+    """Whether ``mla`` runs this decode step via Floodgate."""
     md = attn_metadata
     indexer = getattr(mla.mqa, "indexer", None)
     st = getattr(md, "_floodgate_step", None)
