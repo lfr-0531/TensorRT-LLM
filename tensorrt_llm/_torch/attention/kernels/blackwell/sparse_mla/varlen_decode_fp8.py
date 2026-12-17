@@ -3865,13 +3865,19 @@ def ldg_v8_no_alloc(addr, *, loc=None, ip=None) -> list[Int32]:
 
 
 @dsl_user_op
-def ldg_cg_v4_if(addr, pred, *, loc=None, ip=None) -> list[Int32]:
+def ldg_partial_if(addr: Int64, pred: Int32, width: int, *, loc=None, ip=None) -> list[Int32]:
+    """Load one 32-byte partial as one or two vectors, zeroing inactive splits."""
+    regs = ", ".join(f"${i}" for i in range(width))
+    zero = "".join(f"mov.b32 ${i}, 0; " for i in range(width))
     op = (
-        "{ .reg .pred p; setp.ne.b32 p, $5, 0; "
-        "mov.b32 $0, 0; mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0; "
-        "@p ld.global.cg.v4.b32 {$0, $1, $2, $3}, [$4]; }"
+        f"{{ .reg .pred p; setp.ne.b32 p, ${width + 1}, 0; "
+        f"{zero}@p ld.global.cg.v{width}.b32 {{{regs}}}, [${width}]; }}"
     )
-    return _vector_load(Int32, 4, [Int64(addr), Int32(pred)], op, "=r," * 4 + "l,r", loc, ip)
+    words = []
+    for offset in range(0, 32, 4 * width):
+        args = [Int64(addr + offset), Int32(pred)]
+        words.extend(_vector_load(Int32, width, args, op, "=r," * width + "l,r", loc, ip))
+    return words
 
 
 @dsl_user_op
@@ -3991,7 +3997,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         one_softmax: bool, q_by_k_loader: bool, q_first: bool, pdl: bool, attend_q_early: bool,
         shared_list_early: bool, split_combine: bool, split_combine_tmem: bool,
         sc_lean: bool, sc_defer: bool,
-        sc_helpers: bool, sc_helper_group: int, sc_compact: bool,
+        sc_helpers: bool, sc_helper_group: int, sc_compact: bool, sc_single: bool, sc_vec: int,
     ) -> None:  # fmt: skip
         assert kv_stages in (4, 5)
         super().__init__(
@@ -4044,6 +4050,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         self.sc_lean, self.sc_defer, self.sc_compact = sc_lean, sc_defer, sc_compact
         self.sc_slot_heads = 64 if sc_defer and pair_rows else 128
         self.sc_helpers, self.sc_helper_group = sc_helpers, sc_helper_group
+        self.sc_single, self.sc_vec = sc_single, sc_vec
 
     @cute.jit
     def _state_addr(self, states_base: Int64, row) -> Int64:
@@ -5238,7 +5245,10 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             acc.fill(0.0)
             lmax = neg_inf
             total = Float32(0.0)
-            for g in cutlass.range(0, live, group, unroll=1):
+            # The acquire guarantees 0 < live <= split_kv. A group covering
+            # split_kv has exactly one iteration and no previous sum to rescale.
+            stop = 1 if cutlass.const_expr(self.sc_single) else live
+            for g in cutlass.range(0, stop, group, unroll=1):
                 gl = lse_base + Int64(g) * lse_step
                 go = o_base + Int64(g) * o_step
                 lses = []
@@ -5249,19 +5259,18 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                     if g + q >= live:
                         lse = neg_inf
                     lses.append(lse)
-                    pieces.append(
-                        ldg_cg_v4_if(go + q * o_step, ok) + ldg_cg_v4_if(go + q * o_step + 16, ok)
-                    )
+                    pieces.append(ldg_partial_if(go + q * o_step, ok, self.sc_vec))
                 gmax = lmax
                 for q in cutlass.range_constexpr(group):
                     gmax = cute.arch.fmax(gmax, lses[q])
                 ref = gmax
                 if ref == neg_inf:
                     ref = Float32(0.0)
-                alpha = cute.math.exp2(lmax - ref, fastmath=True)
-                total = total * alpha
-                for e in cutlass.range_constexpr(16):
-                    acc[e] = acc[e] * alpha
+                if cutlass.const_expr(not self.sc_single):
+                    alpha = cute.math.exp2(lmax - ref, fastmath=True)
+                    total = total * alpha
+                    for e in cutlass.range_constexpr(16):
+                        acc[e] = acc[e] * alpha
                 for q in cutlass.range_constexpr(group):
                     w = cute.math.exp2(lses[q] - ref, fastmath=True)
                     total = total + w
@@ -6079,7 +6088,7 @@ class VarlenSparseMlaDecodeRunner:
             if split_combine and not (helpers or defer):
                 correction_regs = 160 if tmem else 168
             reg_nums = (144, correction_regs, 48)
-        inplace_default = n_tiles > 2 * split_kv and not (helpers and ta <= 4)
+        inplace_default = n_tiles > 2 * split_kv
         kv_inplace = _enabled(kv_inplace, "KV_INPLACE", inplace_default)
         if umma_ptx is None:
             umma_ptx = kv_inplace or not (
@@ -6101,6 +6110,14 @@ class VarlenSparseMlaDecodeRunner:
         q_by_k_loader = group_rows == 4 and not (pair_rows or stream_k) and ta <= 2 * max_clusters
         q_first = split_kv == 1 and not (stream_k or q_by_k_loader) and _enabled(q_first, "Q_FIRST")
         shared_list_early = pdl and attend_epoch > 0 and not stream_k
+        sc_single, sc_vec = False, 4
+        if helpers:
+            tiny_group = sc_helper_group == SC_TINY_SPLITS
+            sc_single = split_kv <= sc_helper_group and _enabled(None, "W3_SC_SINGLE", tiny_group)
+            vec_default = 8 if sc_single and tiny_group and not shared_list_early else 4
+            sc_vec = int(os.environ.get("TRTLLM_FLOODGATE_W3_SC_VEC", vec_default))
+            if sc_vec not in (4, 8):
+                raise ValueError("TRTLLM_FLOODGATE_W3_SC_VEC must be 4 or 8")
         attend_q_early = (
             bool(attend_q_early) and pdl and attend_epoch == 0 and not sk_kept and not q_by_k_loader
         )
@@ -6121,6 +6138,7 @@ class VarlenSparseMlaDecodeRunner:
             split_combine_tmem=tmem,
             sc_lean=lean, sc_defer=defer, sc_compact=compact,
             sc_helpers=helpers, sc_helper_group=sc_helper_group,
+            sc_single=sc_single, sc_vec=sc_vec,
         )  # fmt: skip
         cls.switches = config
 
@@ -6134,7 +6152,13 @@ class VarlenSparseMlaDecodeRunner:
             ws = cls._consts[ws_key]
         elif split_kv > 1:
             need = kernel_cls.get_workspace_size(ha, 1, _LATENT, ta, split_kv, Float32)
-            if workspace is None or workspace.numel() < need:
+            # Both partial stores and v8 helper loads address 32-byte chunks
+            # relative to the workspace base, including every split stride.
+            if (
+                workspace is None
+                or workspace.numel() < need
+                or (helpers and workspace.data_ptr() % 32)
+            ):
                 size = kernel_cls.get_workspace_size(
                     ha, 1, _LATENT, 1, max(max_clusters, 2), Float32
                 )

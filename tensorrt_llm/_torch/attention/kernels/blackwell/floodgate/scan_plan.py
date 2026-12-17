@@ -1,21 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The fused decode kernel's scan plan, computed by one small launch for every selecting layer of a
-step (they share the rows' lengths): each CTA pair's slice of all scan rows' pair steps, as
-``FloodgateFusedDecodeFP8._scan_range_all`` plans it in the kernel."""
+"""Plan each CTA pair's scan once per step, shared across selecting layers."""
 
 import torch
 import triton
 import triton.language as tl
 
-# Words per CTA pair: row0, off0, p0, p1, the scan lengths of rows row0 .. row0 + 31, then each
-# CTA's index-K block ids of its first item's pages (PLAN_BLOCKS each; see
-# FloodgateFusedDecodeFP8._item_blocks).
+# Each record holds row0, off0, p0, p1, 32 lengths, two arrays of first-item
+# page IDs and the exact live key count. Pad records to 16-byte alignment.
 PLAN_LENS = 4
 PLAN_BLOCKS = 64
 PLAN_BLOCK_IDS = PLAN_LENS + 32
-PLAN_WORDS = PLAN_BLOCK_IDS + 2 * PLAN_BLOCKS
+PLAN_LIVE_KEYS = PLAN_BLOCK_IDS + 2 * PLAN_BLOCKS
+PLAN_WORDS = PLAN_LIVE_KEYS + 4
 _PLAN_WORDS = tl.constexpr(PLAN_WORDS)
+_PLAN_LIVE_KEYS = tl.constexpr(PLAN_LIVE_KEYS)
 _PLAN_BLOCK_IDS = tl.constexpr(PLAN_BLOCK_IDS)
 _PLAN_BLOCKS = tl.constexpr(PLAN_BLOCKS)
 # Keys per index tile (a pair step scores two).
@@ -40,6 +39,7 @@ def _scan_plan_kernel(
     valid = s < batch
     # A scan row scans the keys of its last (longest) query row.
     lens = tl.load(lens_ptr + s * scan_qn + scan_qn - 1, mask=valid, other=0)
+    live_keys = tl.sum(lens, axis=0)
     n = (((lens + _SCAN_TILE - 1) // _SCAN_TILE + 1) // 2).to(tl.int32)
     n = tl.where(valid, n, 0)
     incl = tl.cumsum(n, axis=0)
@@ -55,6 +55,7 @@ def _scan_plan_kernel(
     tl.store(base + 1, off0)
     tl.store(base + 2, p0)
     tl.store(base + 3, p1)
+    tl.store(base + _PLAN_LIVE_KEYS, live_keys)
     j = tl.arange(0, 32)
     x = tl.minimum(row0 + j, batch - 1)
     tl.store(base + 4 + j, tl.load(lens_ptr + x * scan_qn + scan_qn - 1))
@@ -81,12 +82,14 @@ def scan_plan(
     rows_per_request: int,
     page: int,
 ) -> torch.Tensor:
-    """``[clusters, PLAN_WORDS]`` int32: CTA pair ``c``'s first scan row and step in it, its slice
-    ``[p0, p1)`` of all scan rows' pair steps, the scan lengths of its first 32 rows (the last
-    row's past the rows), and its CTAs' index-K block ids of their first item's pages, for query
-    rows' key counts ``ctx_lens`` (int32, ``scan_qn`` consecutive rows per scan row) and the
-    requests' indexer block table (``page`` keys per block). One launch, no host
-    synchronization."""
+    """Return an int32 plan of shape ``[clusters, PLAN_WORDS]`` without host synchronization.
+
+    Each scan row covers ``scan_qn`` consecutive queries in the int32 ``ctx_lens`` vector.
+    Each CTA pair gets its first row and step, its range of pair steps, 32 scan lengths
+    padded with the last length, and first-item block IDs from ``idx_block_table`` with
+    ``page`` keys per block. The sum of scan lengths counts live keys once per request
+    when ``scan_qn == rows_per_request``.
+    """
     batch = ctx_lens.shape[0] // scan_qn
     plan = torch.empty(clusters, PLAN_WORDS, dtype=torch.int32, device=ctx_lens.device)
     block = max(32, triton.next_power_of_2(batch))
