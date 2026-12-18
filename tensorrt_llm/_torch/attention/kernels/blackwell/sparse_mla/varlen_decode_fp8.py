@@ -3865,8 +3865,10 @@ def ldg_v8_no_alloc(addr, *, loc=None, ip=None) -> list[Int32]:
 
 
 @dsl_user_op
-def ldg_partial_if(addr: Int64, pred: Int32, width: int, *, loc=None, ip=None) -> list[Int32]:
-    """Load one 32-byte partial as one or two vectors, zeroing inactive splits."""
+def ldg_partial_if(
+    addr: Int64, pred: Int32, width: int, words_per_lane: int, *, loc=None, ip=None
+) -> list[Int32]:
+    """Load this lane's partial as one or two vectors, zeroing inactive splits."""
     regs = ", ".join(f"${i}" for i in range(width))
     zero = "".join(f"mov.b32 ${i}, 0; " for i in range(width))
     op = (
@@ -3874,19 +3876,25 @@ def ldg_partial_if(addr: Int64, pred: Int32, width: int, *, loc=None, ip=None) -
         f"{zero}@p ld.global.cg.v{width}.b32 {{{regs}}}, [${width}]; }}"
     )
     words = []
-    for offset in range(0, 32, 4 * width):
+    for offset in range(0, words_per_lane * 4, 4 * width):
         args = [Int64(addr + offset), Int32(pred)]
         words.extend(_vector_load(Int32, width, args, op, "=r," * width + "l,r", loc, ip))
     return words
 
 
 @dsl_user_op
-def st_global_v8_b32_if(addr, words, pred, *, loc=None, ip=None) -> None:
+def st_global_output_if(
+    addr: Int64, words: list[Int32], pred: Int32, *, loc=None, ip=None
+) -> None:
+    """Write four or eight packed pairs for a live head."""
+    width = len(words)
+    regs = ", ".join(f"${i + 1}" for i in range(width))
     op = (
-        "{ .reg .pred p; setp.ne.b32 p, $9, 0; "
-        "@p st.global.L1::no_allocate.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8}; }"
+        f"{{ .reg .pred p; setp.ne.b32 p, ${width + 1}, 0; "
+        f"@p st.global.L1::no_allocate.v{width}.b32 [$0], {{{regs}}}; }}"
     )
-    _asm(None, [Int64(addr), *[Int32(w) for w in words], Int32(pred)], op, "l" + ",r" * 9, loc, ip)
+    args = [Int64(addr), *[Int32(w) for w in words], Int32(pred)]
+    _asm(None, args, op, "l" + ",r" * (width + 1), loc, ip)
 
 
 @dsl_user_op
@@ -3998,6 +4006,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         shared_list_early: bool, split_combine: bool, split_combine_tmem: bool,
         sc_lean: bool, sc_defer: bool,
         sc_helpers: bool, sc_helper_group: int, sc_compact: bool, sc_single: bool, sc_vec: int,
+        sc_pair: bool,
     ) -> None:  # fmt: skip
         assert kv_stages in (4, 5)
         super().__init__(
@@ -4041,16 +4050,16 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         # producer. A blocked register increase prevents the TMEM barrier from completing.
         compute_regs = 2 * self.softmax_reg_num + self.correction_reg_num
         producer_budget = 4 * self.launch_reg_num - compute_regs
-        self.qk_warp_reg_num = (
-            self.other_reg_num if self.q_by_k_loader or producer_budget < 64 else 64
-        )
+        # Four-way helpers need the full QK register allocation even when K loads Q.
+        full_qk = not self.q_by_k_loader or (sc_helpers and sc_helper_group == 4)
+        self.qk_warp_reg_num = 64 if full_qk and producer_budget >= 64 else self.other_reg_num
         assert max(self.other_reg_num, self.qk_warp_reg_num) <= producer_budget
 
         self.split_combine, self.split_combine_tmem = split_combine, split_combine_tmem
         self.sc_lean, self.sc_defer, self.sc_compact = sc_lean, sc_defer, sc_compact
         self.sc_slot_heads = 64 if sc_defer and pair_rows else 128
         self.sc_helpers, self.sc_helper_group = sc_helpers, sc_helper_group
-        self.sc_single, self.sc_vec = sc_single, sc_vec
+        self.sc_single, self.sc_vec, self.sc_pair = sc_single, sc_vec, sc_pair
 
     @cute.jit
     def _state_addr(self, states_base: Int64, row) -> Int64:
@@ -5197,7 +5206,10 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
 
     @cute.jit
     def _sc_helper_combine(self, batch, rows, mAccO, mAccLSE, mO, split_kv, warp, n_warps):
-        """Merge a 16-column chunk for 32 heads per task, one head per lane.
+        """Merge a 16-column chunk for 16 or 32 heads per warp.
+
+        Adjacent lanes can share a head, reading consecutive 16-byte halves
+        of its 32-byte partial and accumulating independent FP32 pairs.
 
         Each arriving split adds one to the low half of its counter and the live
         split count to the high half. The high half equals the square of the low
@@ -5208,7 +5220,10 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         chunks = half_heads * self.latent_dim // 16
         nthr = self.group_threads
         parities = 2 if self.num_heads > half_heads else 1
-        groups = half_heads // 32
+        lanes_per_head = 2 if self.sc_pair else 1
+        heads_per_warp = 32 // lanes_per_head
+        values = 16 // lanes_per_head
+        groups = half_heads // heads_per_warp
         dchunks = self.latent_dim // 16
         per_row = parities * dchunks * groups
         lane = cute.arch.lane_idx()
@@ -5217,7 +5232,8 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             row = t // per_row
             cta = t // (dchunks * groups) % parities
             kd = t // groups % dchunks
-            head = t % groups * 32 + lane
+            head = t % groups * heads_per_warp + lane // lanes_per_head
+            offset = lane % lanes_per_head * values
             d = kd * 16
             col = d % self.mma_pv_tiler[1]
             k = d // self.mma_pv_tiler[1] * (cols // 16) + col % cols // 16
@@ -5237,11 +5253,12 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             slot0 = row * split_kv
             lse_base = ws_lse + Int64(slot0 * 128 + cta * half_heads + head) * 4
             o_base = ws_o + ((Int64(slot0) * 2 + cta) * chunks + k * nthr + tid) * 32
+            o_base = o_base + offset * 2
             lse_step = 128 * 4
             o_step = 2 * chunks * 32
             group = self.sc_helper_group
             neg_inf = Float32(-self.acc_dtype.inf)
-            acc = cute.make_rmem_tensor(cute.make_layout(16), Float32)
+            acc = cute.make_rmem_tensor(cute.make_layout(values), Float32)
             acc.fill(0.0)
             lmax = neg_inf
             total = Float32(0.0)
@@ -5259,7 +5276,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                     if g + q >= live:
                         lse = neg_inf
                     lses.append(lse)
-                    pieces.append(ldg_partial_if(go + q * o_step, ok, self.sc_vec))
+                    pieces.append(ldg_partial_if(go + q * o_step, ok, self.sc_vec, values // 2))
                 gmax = lmax
                 for q in cutlass.range_constexpr(group):
                     gmax = cute.arch.fmax(gmax, lses[q])
@@ -5269,24 +5286,32 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                 if cutlass.const_expr(not self.sc_single):
                     alpha = cute.math.exp2(lmax - ref, fastmath=True)
                     total = total * alpha
-                    for e in cutlass.range_constexpr(16):
+                    for e in cutlass.range_constexpr(values):
                         acc[e] = acc[e] * alpha
                 for q in cutlass.range_constexpr(group):
                     w = cute.math.exp2(lses[q] - ref, fastmath=True)
                     total = total + w
-                    for e in cutlass.range_constexpr(8):
-                        acc[2 * e] = acc[2 * e] + w * bf16_lo(pieces[q][e])
-                        acc[2 * e + 1] = acc[2 * e + 1] + w * bf16_hi(pieces[q][e])
+                    for e in cutlass.range_constexpr(values // 2):
+                        if cutlass.const_expr(self.sc_pair):
+                            pair = (bf16_lo(pieces[q][e]), bf16_hi(pieces[q][e]))
+                            acc[2 * e], acc[2 * e + 1] = cute.arch.fma_packed_f32x2(
+                                pair, (w, w), (acc[2 * e], acc[2 * e + 1]), rnd="rn"
+                            )
+                        else:
+                            acc[2 * e] = acc[2 * e] + w * bf16_lo(pieces[q][e])
+                            acc[2 * e + 1] = acc[2 * e + 1] + w * bf16_hi(pieces[q][e])
                 lmax = gmax
             inv = Float32(0.0)
             if total > 0.0:
                 inv = cute.arch.rcp_approx(total)
-            o = [acc[e] * inv for e in range(16)]
+            o = [acc[e] * inv for e in range(values)]
 
             logical_head = cta * half_heads + head
             index = (Int64(row) * self.num_heads + logical_head) * self.latent_dim + d
-            words = [self._pack_out2(o[2 * e], o[2 * e + 1]) for e in range(8)]
-            st_global_v8_b32_if(out + index * 2, words, Int32(logical_head < self.num_heads))
+            words = [self._pack_out2(o[2 * e], o[2 * e + 1]) for e in range(values // 2)]
+            st_global_output_if(
+                out + (index + offset) * 2, words, Int32(logical_head < self.num_heads)
+            )
 
     @cute.jit
     def _pack_out2(self, lo: Float32, hi: Float32) -> Int32:
@@ -5606,19 +5631,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         # A shared layer reuses the selection, but its Q and KV still depend on RoPE.
         first_start, first_count = Int32(0), Int32(0)
         first_entries = (Int32(0),) * 5
-        if cutlass.const_expr(self.shared_list_early):
-            if warp_idx == self.load_tma_k_warp_id:
-                first_sched = self._attn_scheduler(params, rows)
-                first_tile = first_sched.get_current_work()
-                if first_tile.is_valid_tile:
-                    row, split = first_tile.tile_idx[2:4]
-                    total = self._row_total(kv, row)
-                    first_start, first_count = self._split_range(
-                        self._tile_count(total), split, split_kv
-                    )
-                    if first_count > 0:
-                        first_entries = (total, *self._key_entries(kv, row, first_start, total))
-        if cutlass.const_expr(self.pdl):
+        if cutlass.const_expr(self.pdl and not self.shared_list_early):
             if cutlass.const_expr(self.attend_q_early):
                 if warp_idx == self.mma_qk_warp_id:
                     first_tile = self._attn_scheduler(params, rows).get_current_work()
@@ -5626,13 +5639,35 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                         state = make_state(Producer, self.load_q_stage)
                         self._issue_unit_q(first_tile.tile_idx, query, state)
             cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.sc_pair or self.shared_list_early):
+            if warp_idx == self.load_tma_k_warp_id:
+                first_sched = self._attn_scheduler(params, rows)
+                first_tile = first_sched.get_current_work()
+                if first_tile.is_valid_tile:
+                    row, split = first_tile.tile_idx[2:4]
+                    total = self._row_total(kv, row)
+                    # Read the common two-tile partition while the count is in flight.
+                    # _key_entries clamps reads to the list and masks its unused tail.
+                    if cutlass.const_expr(self.sc_pair):
+                        entries = self._key_entries(kv, row, split * 2, total)
+                    first_start, first_count = self._split_range(
+                        self._tile_count(total), split, split_kv
+                    )
+                    if cutlass.const_expr(self.sc_pair):
+                        if first_count > 0 and first_start != split * 2:
+                            entries = self._key_entries(kv, row, first_start, total)
+                        first_entries = (total, *entries)
+                    elif first_count > 0:
+                        first_entries = (total, *self._key_entries(kv, row, first_start, total))
+        if cutlass.const_expr(self.shared_list_early):
+            cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.sc_helpers):
             # All active splits fit in one wave, so a warp handles at most one
             # row. Reuse its count for the split bounds, masking and epilogue.
             work = self._attn_scheduler(params, rows).get_current_work()
             helper_total = first_entries[0]
             read_count = work.is_valid_tile
-            if cutlass.const_expr(self.shared_list_early):
+            if cutlass.const_expr(self.sc_pair or self.shared_list_early):
                 read_count = read_count & (warp_idx != self.load_tma_k_warp_id)
             if read_count:
                 helper_total = self._row_total(rows, work.tile_idx[2])
@@ -5667,7 +5702,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             if cutlass.const_expr(not self.split_combine):
                 ahead = self._attn_scheduler(params, rows)
                 ahead.advance_to_next_work()
-            prefetched = Int32(self.shared_list_early)
+            prefetched = Int32(self.sc_pair or self.shared_list_early)
             while tile.is_valid_tile:
                 next_row = Int32(-1)
                 if cutlass.const_expr(not self.split_combine):
@@ -6110,12 +6145,27 @@ class VarlenSparseMlaDecodeRunner:
         q_by_k_loader = group_rows == 4 and not (pair_rows or stream_k) and ta <= 2 * max_clusters
         q_first = split_kv == 1 and not (stream_k or q_by_k_loader) and _enabled(q_first, "Q_FIRST")
         shared_list_early = pdl and attend_epoch > 0 and not stream_k
-        sc_single, sc_vec = False, 4
+        sc_single, sc_vec, sc_pair = False, 4, False
         if helpers:
             tiny_group = sc_helper_group == SC_TINY_SPLITS
             sc_single = split_kv <= sc_helper_group and _enabled(None, "W3_SC_SINGLE", tiny_group)
-            vec_default = 8 if sc_single and tiny_group and not shared_list_early else 4
-            sc_vec = int(os.environ.get("TRTLLM_FLOODGATE_W3_SC_VEC", vec_default))
+            # Pair lanes for at most one 128-head tile across all rows. The doubled
+            # task count must still fit the idle warps without a second iteration.
+            # Explicit vector widths keep the original one-lane mapping for A/B runs.
+            vec_override = os.environ.get("TRTLLM_FLOODGATE_W3_SC_VEC")
+            sc_pair = (
+                sc_single
+                and tiny_group
+                and split_kv == SC_TINY_SPLITS
+                and rows_per_request == 1
+                and ta * ha <= 128
+                and 2 * helper_tasks <= SC_HELPERS_MAX_TASKS_PER_CTA * idle_ctas
+                and vec_override is None
+                and _enabled(None, "W4_SC_PAIR")
+            )
+            use_v8 = sc_single and tiny_group and not (shared_list_early or sc_pair)
+            vec_default = 8 if use_v8 else 4
+            sc_vec = vec_default if vec_override is None else int(vec_override)
             if sc_vec not in (4, 8):
                 raise ValueError("TRTLLM_FLOODGATE_W3_SC_VEC must be 4 or 8")
         attend_q_early = (
@@ -6138,7 +6188,7 @@ class VarlenSparseMlaDecodeRunner:
             split_combine_tmem=tmem,
             sc_lean=lean, sc_defer=defer, sc_compact=compact,
             sc_helpers=helpers, sc_helper_group=sc_helper_group,
-            sc_single=sc_single, sc_vec=sc_vec,
+            sc_single=sc_single, sc_vec=sc_vec, sc_pair=sc_pair,
         )  # fmt: skip
         cls.switches = config
 

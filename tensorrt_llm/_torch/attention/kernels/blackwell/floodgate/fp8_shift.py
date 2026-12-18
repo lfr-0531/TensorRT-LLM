@@ -32,6 +32,7 @@ def _rescale_tokens_kernel(
     CLEAR_P2: tl.constexpr,
     UNIT: tl.constexpr,
     PDL: tl.constexpr,
+    PREFETCH_WEIGHTS: tl.constexpr,
 ):
     if PDL:
         # The next kernel may launch now; this one ends only after the kernel before it.
@@ -39,6 +40,10 @@ def _rescale_tokens_kernel(
     tok = tl.program_id(0).to(tl.int64)
     heads = tl.arange(0, H)
     offs = (tok * H + heads)[:, None] * D + tl.arange(0, D)[None, :]
+    if PREFETCH_WEIGHTS:
+        # Keep the weight loads ahead of the query loads so they overlap the norm reduction.
+        w = tl.load(w_ptr + tok * H + heads).to(tl.float32)
+        tl.debug_barrier()
     x = tl.load(q_ptr + offs).to(tl.float32)
     if L2:
         mag = tl.maximum(tl.sqrt(tl.sum(x * x, axis=1)), 1e-30)
@@ -46,7 +51,9 @@ def _rescale_tokens_kernel(
         mag = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-30)
     shift = tl.maximum(tl.ceil(tl.log2(mag / q_max)), 0.0)
     tl.store(q_out_ptr + offs, (x * tl.exp2(-shift)[:, None]).to(tl.float8e4nv))
-    w = tl.load(w_ptr + tok * H + heads) * tl.exp2(shift)
+    if not PREFETCH_WEIGHTS:
+        w = tl.load(w_ptr + tok * H + heads)
+    w = w * tl.exp2(shift)
     w_abs_sum = tl.maximum(tl.sum(tl.abs(w), axis=0), 1e-30)
     unit = tl.exp2(-tl.ceil(tl.log2(w_abs_sum)))
     w_out = w * unit
@@ -115,9 +122,20 @@ def rescale_fp8_tokens(
         words = clear.numel() // n_tokens
     if unit is not None:
         assert unit.dtype == torch.float32 and unit.is_contiguous() and unit.shape[0] >= n_tokens
+    prefetch_weights = (
+        h in (32, 64)
+        and d == 128
+        and bound == "l2"
+        and words == 288  # Decode state header and 256 histogram bins.
+        and unit is None
+        and w_dtype == torch.float16
+        and weights.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    )
+    if not prefetch_weights:
+        weights = weights.float()
     _rescale_tokens_kernel[(n_tokens,)](
         q,
-        weights.float().contiguous(),
+        weights.contiguous(),
         q_out,
         w_out,
         clear if clear is not None else q_out,
@@ -130,6 +148,9 @@ def rescale_fp8_tokens(
         CLEAR_P2=triton.next_power_of_2(max(words, 1)),
         UNIT=unit is not None,
         PDL=pdl,
+        PREFETCH_WEIGHTS=prefetch_weights,
+        # The weight reduction order affects rounding at power-of-two boundaries.
+        num_warps=4,
         launch_pdl=pdl,
     )
     return q_out, w_out
