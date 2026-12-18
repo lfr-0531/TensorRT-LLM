@@ -1113,16 +1113,18 @@ def test_shared_topk_lifecycle(monkeypatch):
     backend_args = DSABackendForwardArgs(indexer_intermediates=[])
 
     def _predict(backend, input_type):
-        return DSATrtllmAttention.sparse_attn_predict(
+        pred = DSATrtllmAttention.sparse_attn_predict(
             backend,
             torch.empty((2, 1)),
+            None,
             None,
             metadata,
             AttentionForwardArgs(
                 attention_input_type=input_type,
                 sparse_backend_args=backend_args,
             ),
-        )[0]
+        )
+        return pred.indices if pred is not None else None
 
     with patch(
         "tensorrt_llm._torch.attention.backends.sparse.dsa.backend."

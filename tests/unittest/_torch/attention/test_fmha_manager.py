@@ -619,6 +619,94 @@ def test_fmha_cache_separates_block_sparse_mode(block_sparse_first: bool) -> Non
     assert len(manager._cache) == 2
 
 
+def test_fmha_cache_separates_dynamic_sparse_runtime_modes() -> None:
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    sparse_fmha = FakeFmha(
+        attn,
+        "sparse",
+        events,
+        support_predicate=lambda forward_args: forward_args.sparse_runtime_params.is_sparse(),
+    )
+    dense_fmha = FakeFmha(
+        attn,
+        "dense",
+        events,
+        support_predicate=lambda forward_args: not forward_args.sparse_runtime_params.is_sparse(),
+    )
+    manager.fmha_libs = [sparse_fmha, dense_fmha]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    q = torch.empty((1, 4))
+    dense_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        sparse_runtime_params=SparseRuntimeParams(),
+    )
+    skip_softmax_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        sparse_runtime_params=SparseRuntimeParams(threshold_scale_factor_prefill=500.0),
+    )
+    indexed_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        sparse_runtime_params=SparseRuntimeParams(sparse_attn_indices=torch.tensor([0])),
+    )
+    bsr_exact_fmha = FakeFmha(
+        attn,
+        "bsr-exact",
+        events,
+        support_predicate=lambda forward_args: (
+            forward_args.sparse_runtime_params.block_sparse_inputs is not None
+            and not forward_args.sparse_runtime_params.block_sparse_inputs.use_proxy_routes
+        ),
+    )
+    bsr_exact_fmha.supports_block_sparse_inputs = True
+    bsr_proxy_fmha = FakeFmha(
+        attn,
+        "bsr-proxy",
+        events,
+        support_predicate=lambda forward_args: (
+            forward_args.sparse_runtime_params.block_sparse_inputs is not None
+            and forward_args.sparse_runtime_params.block_sparse_inputs.use_proxy_routes
+        ),
+    )
+    bsr_proxy_fmha.supports_block_sparse_inputs = True
+    manager.fmha_libs = [bsr_exact_fmha, bsr_proxy_fmha, sparse_fmha, dense_fmha]
+    bsr_exact_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        sparse_runtime_params=SparseRuntimeParams(
+            block_sparse_inputs=BlockSparseForwardInputs(
+                q_block_size=64,
+                kv_block_size=64,
+                max_blocks_per_row=1,
+                block_indptr=torch.tensor([[[0, 1]]], dtype=torch.int32),
+                block_indices=torch.tensor([0], dtype=torch.int32),
+            )
+        ),
+    )
+    bsr_proxy_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        sparse_runtime_params=SparseRuntimeParams(
+            block_sparse_inputs=BlockSparseForwardInputs(
+                q_block_size=64,
+                kv_block_size=64,
+                max_blocks_per_row=1,
+                block_indptr=torch.tensor([[[0, 1]]], dtype=torch.int32),
+                block_indices=torch.tensor([0], dtype=torch.int32),
+                k_summary=torch.zeros((1, 1, 1, 4)),
+                v_summary=torch.zeros((1, 1, 1, 4)),
+            )
+        ),
+    )
+
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        assert manager.select(attn, q, None, None, metadata, dense_args) is dense_fmha
+        assert manager.select(attn, q, None, None, metadata, skip_softmax_args) is sparse_fmha
+        assert manager.select(attn, q, None, None, metadata, indexed_args) is sparse_fmha
+        assert manager.select(attn, q, None, None, metadata, bsr_exact_args) is bsr_exact_fmha
+        assert manager.select(attn, q, None, None, metadata, bsr_proxy_args) is bsr_proxy_fmha
+
+    assert len(manager._cache) == 5
+
+
 @pytest.mark.parametrize("deferred_first", [False, True])
 def test_deferred_prologue_requests_only_reach_libraries_that_declare_support(
     deferred_first: bool,

@@ -174,6 +174,10 @@ def _support_result(
     attn.attention_chunk_size = attention_chunk_size
     if has_sparse_attention:
         attn.sparse_params = SimpleNamespace(algorithm="mqa_gqa")
+    if has_sparse_runtime_metadata:
+        num_sparse_topk = 1
+    else:
+        num_sparse_topk = 0
     if kv_lora_rank is not None:
         attn.kv_lora_rank = kv_lora_rank
     if qk_rope_head_dim is not None:
@@ -205,8 +209,8 @@ def _support_result(
         forward_args.mla_bmm2_scale = _TensorSpec((1,), torch.float32)
     if mla_fp8_inputs is not None:
         forward_args = replace(forward_args, **mla_fp8_inputs)
-    if has_sparse_runtime_metadata:
-        forward_args.sparse_runtime_params = SparseRuntimeParams(sparse_kv_indices=torch.empty(1))
+    if has_sparse_attention:
+        forward_args.sparse_runtime_params = SparseRuntimeParams(sparse_attn_indices=torch.empty(1))
     if attention_input_type == AttentionInputType.context_only:
         num_contexts, num_generations, num_ctx_tokens = 1, 0, 4
         kv_lens = [4]
@@ -238,7 +242,7 @@ def _support_result(
         )
     metadata = SimpleNamespace(
         helix_position_offsets=None,
-        num_sparse_topk=0,
+        num_sparse_topk=num_sparse_topk,
         use_spec_decoding=use_spec_decoding,
         is_spec_dec_tree=is_spec_dec_tree,
         is_spec_dec_dynamic_tree=False,

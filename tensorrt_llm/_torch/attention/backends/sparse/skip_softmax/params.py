@@ -15,15 +15,18 @@
 """Skip-softmax parameter and calibration types."""
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Union
 
 from pydantic import ConfigDict, model_validator
 from pydantic import Field as PydanticField
 
 from tensorrt_llm.llmapi.utils import StrictBaseModel
 
-from ..params import SparseParams, SparseRuntimeParams
+from ..params import SparseAttnPrediction, SparseParams, SparseRuntimeParams
 from ..timestep_phase import graph_phase_for_timestep
+
+if TYPE_CHECKING:
+    from ...interface import AttentionForwardArgs
 
 _RESERVED_FORMULA_KEYS = frozenset({"formula", "target_sparsity"})
 _SKIP_SOFTMAX_ALGORITHMS = frozenset({"skip_softmax", "softmax_skip"})
@@ -352,6 +355,28 @@ class SkipSoftmaxScheduler:
             disabled_until_timestep=disabled_until_timestep,
         )
 
+    def resolve_thresholds(
+        self,
+        *,
+        timestep: Any = None,
+        graph_phase: Optional[int] = None,
+    ) -> tuple[float, float]:
+        """Return ``(prefill, decode)`` threshold scale factors for the active phase.
+
+        ``graph_phase`` lets a caller that already resolved the dense-prefix
+        phase host-side (the CUDA-graph runner does, to build its key) pass it
+        in, so this never has to read ``timestep`` -- a ``.item()`` on a CUDA
+        tensor -- while a graph is being captured.
+        """
+        if graph_phase is None:
+            graph_phase = graph_phase_for_timestep(
+                timestep,
+                disabled_until_timestep=self.disabled_until_timestep,
+            )
+        if graph_phase == 0:
+            return 0.0, 0.0
+        return self.threshold_scale_factor_prefill, self.threshold_scale_factor_decode
+
     def get_runtime_params(
         self,
         *,
@@ -359,30 +384,14 @@ class SkipSoftmaxScheduler:
         timestep: Any = None,
         graph_phase: Optional[int] = None,
     ) -> SparseRuntimeParams:
-        """Return runtime parameters with skip-softmax thresholds.
-
-        ``graph_phase`` lets a caller that already resolved the dense-prefix
-        phase host-side (the CUDA-graph runner does, to build its key) pass it
-        in, so this never has to read ``timestep`` -- a ``.item()`` on a CUDA
-        tensor -- while a graph is being captured.
-        """
+        """Return runtime parameters with skip-softmax thresholds."""
         if runtime_params is None:
             runtime_params = SparseRuntimeParams()
-        if graph_phase is None:
-            graph_phase = graph_phase_for_timestep(
-                timestep,
-                disabled_until_timestep=self.disabled_until_timestep,
-            )
-        if graph_phase == 0:
-            return replace(
-                runtime_params,
-                threshold_scale_factor_prefill=0.0,
-                threshold_scale_factor_decode=0.0,
-            )
+        prefill, decode = self.resolve_thresholds(timestep=timestep, graph_phase=graph_phase)
         return replace(
             runtime_params,
-            threshold_scale_factor_prefill=self.threshold_scale_factor_prefill,
-            threshold_scale_factor_decode=self.threshold_scale_factor_decode,
+            threshold_scale_factor_prefill=prefill,
+            threshold_scale_factor_decode=decode,
         )
 
 
@@ -398,3 +407,25 @@ class SkipSoftmaxParams(SparseParams):
     def disabled_until_timestep(self) -> Optional[float]:
         """Normalized timestep cutoff owned by the scheduler."""
         return self.scheduler.disabled_until_timestep
+
+    def predict_sparse_attn(
+        self,
+        forward_args: "AttentionForwardArgs",
+    ) -> Optional[SparseAttnPrediction]:
+        """Schedule skip-softmax thresholds for one attention call."""
+        from ...interface import AttentionInputType
+
+        prefill, decode = self.scheduler.resolve_thresholds(
+            timestep=forward_args.timestep,
+            graph_phase=forward_args.sparse_attn_phase,
+        )
+        if forward_args.attention_input_type == AttentionInputType.context_only:
+            decode = 0.0
+        elif forward_args.attention_input_type == AttentionInputType.generation_only:
+            prefill = 0.0
+        if prefill <= 0.0 and decode <= 0.0:
+            return None
+        return SparseAttnPrediction(
+            threshold_scale_factor_prefill=prefill,
+            threshold_scale_factor_decode=decode,
+        )

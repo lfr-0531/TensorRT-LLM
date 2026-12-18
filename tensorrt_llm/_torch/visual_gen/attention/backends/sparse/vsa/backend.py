@@ -29,6 +29,7 @@ from ......attention.backends.interface import PredefinedAttentionMask
 from ......attention.backends.sparse.params import SparseBackendForwardArgs
 from ...cute_dsl import CuTeDSLAttention
 from ...trtllm import TrtllmAttention
+from ..cute_block_sparse import execute_cute_block_sparse_attention
 from .metadata import VSA_BLOCK_SIZE, VSAMetadata
 from .predictor import VSAForwardInputs, VSAPredictor, vsa_post_process
 
@@ -169,7 +170,7 @@ class VSATrtllmAttention(TrtllmAttention):
             gate_compress=kwargs.pop("gate_compress", None),
             gate_fine=kwargs.pop("gate_fine", None),
             use_sparse_fine=use_sparse_fine,
-            produce_block_sparse_inputs=use_sparse_fine,
+            route_format="bsr",
             metadata=metadata,
         )
         sparse_backend_args = None
@@ -268,7 +269,7 @@ class VSACuTeDSLAttention(CuTeDSLAttention):
             gate_compress=gate_compress,
             gate_fine=gate_fine,
             use_sparse_fine=use_cute,
-            produce_block_sparse_inputs=False,
+            route_format="table",
             metadata=metadata,
         )
         if use_cute:
@@ -282,26 +283,16 @@ class VSACuTeDSLAttention(CuTeDSLAttention):
         return vsa_post_process(fine_output, inputs)
 
     def _execute_sparse_fine(self, inputs: VSAForwardInputs) -> torch.Tensor:
-        """Execute only the CuTe-specific VSA fine kernel."""
+        """Execute the CuTe-specific VSA fine kernel from shared ``BlockSparseForwardInputs``."""
 
-        q_hnd = inputs.q.transpose(1, 2).contiguous()
-        k_hnd = inputs.k.transpose(1, 2).contiguous()
-        v_hnd = inputs.v.transpose(1, 2).contiguous()
-        q2k_num = torch.full(
-            (inputs.batch_size, q_hnd.shape[1], inputs.num_cubes),
-            inputs.cur_topk,
-            dtype=torch.int32,
-            device=inputs.q.device,
+        assert inputs.block_sparse_inputs is not None
+        return execute_cute_block_sparse_attention(
+            inputs.q,
+            inputs.k,
+            inputs.v,
+            inputs.block_sparse_inputs,
+            kernel_fn=block_sparse_attn_from_indices_cute,
         )
-        output_hnd, _lse = block_sparse_attn_from_indices_cute(
-            q_hnd,
-            k_hnd,
-            v_hnd,
-            q2k_idx=inputs.topk_indices.contiguous(),
-            q2k_num=q2k_num,
-            variable_block_sizes=inputs.variable_block_sizes.to(torch.int32),
-        )
-        return output_hnd.transpose(1, 2)
 
     def forward_with_lse(
         self,

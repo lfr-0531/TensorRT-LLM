@@ -16,7 +16,7 @@ Each forward override runs the target's decode composition (``attention_forward`
 step is a decode step (``dispatch.Phase.DECODE``) and the built-in method otherwise.
 """
 
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 
@@ -32,6 +32,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmA
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.module import DSAHooks
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseAttnPrediction
 from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.models.modeling_deepseekv3 import DeepseekV32Attention
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor
@@ -305,13 +306,14 @@ class GlmDsaBackend(DSATrtllmAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: DSAtrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Optional[SparseAttnPrediction]:
         """Run the DSA indexer and convert its local TopK to paged indices."""
         if dispatch.phase() is not dispatch.Phase.DECODE:
             return super().sparse_attn_predict(
-                q=q, k=k, metadata=metadata, forward_args=forward_args
+                q=q, k=k, v=v, metadata=metadata, forward_args=forward_args
             )
         is_generation = forward_args.attention_input_type == AttentionInputType.generation_only
         sparse_backend_args = forward_args.sparse_backend_args
@@ -405,8 +407,10 @@ class GlmDsaBackend(DSATrtllmAttention):
                 metadata._cached_num_pool_tokens,
             )
             metadata.nvfp4_mla_context_fp8_scratch = scratch
-            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-            return compact_indices, None
+            return SparseAttnPrediction(
+                indices=compact_indices,
+                aux_kv_cache_pool_ptr=scratch.data_ptr(),
+            )
 
         if bridge is not None:
             topk_indices_global = dispatch.get_impl(bridge_path, "remap_topk_to_global")(
@@ -441,10 +445,12 @@ class GlmDsaBackend(DSATrtllmAttention):
             )
             # Static sparse MLA treats indices as offsets from kvPtr. Feed it
             # compact offsets and the FP8 scratch base; TRTLLMGen is unchanged.
-            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-            return compact_indices, None
+            return SparseAttnPrediction(
+                indices=compact_indices,
+                aux_kv_cache_pool_ptr=scratch.data_ptr(),
+            )
 
-        return topk_indices_global, None
+        return SparseAttnPrediction(indices=topk_indices_global)
 
 
 class GlmIndexer(Indexer):

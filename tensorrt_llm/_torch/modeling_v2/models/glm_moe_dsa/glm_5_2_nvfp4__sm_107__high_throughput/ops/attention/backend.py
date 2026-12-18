@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 
@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseAttnPrediction
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -157,11 +158,11 @@ class RubinDSATrtllmAttention(TrtllmAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: DSAtrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Optional[SparseAttnPrediction]:
         """Run the DSA indexer and convert its local TopK to paged indices."""
-        forward_args.sparse_runtime_params.max_num_ctas_per_seq_kv = None
         is_generation = forward_args.attention_input_type == AttentionInputType.generation_only
         sparse_backend_args = forward_args.sparse_backend_args
         phase_start = metadata.num_ctx_tokens if is_generation else 0
@@ -232,8 +233,10 @@ class RubinDSATrtllmAttention(TrtllmAttention):
                 metadata._cached_num_pool_tokens,
             )
             metadata.nvfp4_mla_context_fp8_scratch = scratch
-            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-            return compact_indices, None
+            return SparseAttnPrediction(
+                indices=compact_indices,
+                aux_kv_cache_pool_ptr=scratch.data_ptr(),
+            )
 
         worklist = None
         if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4 and is_generation:
@@ -263,14 +266,17 @@ class RubinDSATrtllmAttention(TrtllmAttention):
             num_rows = topk_indices_global.shape[0]
             # Medium decode batches split V rather than KV, avoiding a
             # separate partial-output reduction.
-            if (
-                is_generation
-                and self.num_heads == 64
-                and self.head_dim == 576
-                and topk_indices_global.shape[1] == 2048
-                and 49 <= num_rows <= 106
-            ):
-                forward_args.sparse_runtime_params.max_num_ctas_per_seq_kv = 1
+            max_num_ctas_per_seq_kv = (
+                1
+                if (
+                    is_generation
+                    and self.num_heads == 64
+                    and self.head_dim == 576
+                    and topk_indices_global.shape[1] == 2048
+                    and 49 <= num_rows <= 106
+                )
+                else None
+            )
             if num_rows > scratch.shape[0] or num_rows > compact_indices.shape[0]:
                 raise RuntimeError(
                     "NVFP4 MLA generation rows exceed the allocated MTP "
@@ -280,8 +286,11 @@ class RubinDSATrtllmAttention(TrtllmAttention):
             compact_indices = compact_indices[:num_rows]
             owner_indices = worklist.try_gather(self, metadata, topk_indices_global, scratch)
             if owner_indices is not None:
-                forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-                return owner_indices, None
+                return SparseAttnPrediction(
+                    indices=owner_indices,
+                    aux_kv_cache_pool_ptr=scratch.data_ptr(),
+                    max_num_ctas_per_seq_kv=max_num_ctas_per_seq_kv,
+                )
             torch.ops.trtllm.nvfp4_mla_kv_cache_gather(
                 metadata.host_kv_cache_pool_pointers,
                 metadata.host_kv_cache_pool_mapping,
@@ -295,10 +304,13 @@ class RubinDSATrtllmAttention(TrtllmAttention):
             )
             # Static sparse MLA treats indices as offsets from kvPtr. Feed it
             # compact offsets and the FP8 scratch base; TRTLLMGen is unchanged.
-            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-            return compact_indices, None
+            return SparseAttnPrediction(
+                indices=compact_indices,
+                aux_kv_cache_pool_ptr=scratch.data_ptr(),
+                max_num_ctas_per_seq_kv=max_num_ctas_per_seq_kv,
+            )
 
-        return topk_indices_global, None
+        return SparseAttnPrediction(indices=topk_indices_global)
 
     def _remap_topk_to_global(
         self,
@@ -386,16 +398,6 @@ class RubinDSATrtllmAttention(TrtllmAttention):
         if worklist is not None:
             worklist.record_remap(leader, slot, batched)
         return batched[slot]
-
-    def sparse_kv_predict(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        metadata: DSAtrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """No-op KV prediction; DSA uses indexer-based selection instead."""
-        return None, None
 
     def mla_rope_append_paged_kv_assign_q(
         self,

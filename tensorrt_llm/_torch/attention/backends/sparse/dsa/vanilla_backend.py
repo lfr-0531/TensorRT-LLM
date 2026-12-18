@@ -48,6 +48,10 @@ from tensorrt_llm._torch.attention.backends.interface import (
     PositionalEmbeddingParams,
     merge_attention_forward_args,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import (
+    SparseAttnPrediction,
+    SparseKVPrediction,
+)
 from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
 from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
 from tensorrt_llm._torch.modules.layer_norm import LayerNorm
@@ -1854,22 +1858,24 @@ class DSAVanillaAttention(VanillaAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: DSAtrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Optional[SparseAttnPrediction]:
         """Run the torch indexer and return TRTLLM-compatible pool indices."""
         _, global_topk = self._predict_topk(q, k, metadata, forward_args)
-        return global_topk, None
+        return SparseAttnPrediction(indices=global_topk)
 
     def sparse_kv_predict(
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: DSAtrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Optional[SparseKVPrediction]:
         """No-op KV prediction; DSA uses indexer-based selection instead."""
-        return None, None
+        return None
 
     @staticmethod
     def _pack_inline_scale_latent(

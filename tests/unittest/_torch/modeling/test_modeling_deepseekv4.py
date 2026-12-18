@@ -605,11 +605,6 @@ def test_deepseek_v4_attention_forward_injects_attn_sink(monkeypatch):
         return "ok"
 
     monkeypatch.setattr(TrtllmAttention, "forward", fake_forward)
-    monkeypatch.setattr(
-        DeepseekV4TrtllmAttention,
-        "_prepare_sparse_forward_args",
-        lambda self, metadata, forward_args: forward_args,
-    )
     attn = object.__new__(DeepseekV4TrtllmAttention)
     sink = torch.ones(4, dtype=torch.float32)
     attn.attn_sink = torch.nn.Parameter(sink, requires_grad=False)

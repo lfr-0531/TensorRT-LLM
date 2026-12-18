@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 
@@ -27,6 +27,7 @@ from ..mixed_precision_high_rows import (
     overlay_mixed_precision_high_rows,
 )
 from ..offload_kernels import gather_sparse_batch_rows, merge_sparse_arena_indices
+from ..params import SparseAttnPrediction
 from .indexer import (
     Indexer,
     transform_local_topk_and_prepare_pool_view,
@@ -162,9 +163,10 @@ class DSATrtllmAttention(TrtllmAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: DSAtrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Optional[SparseAttnPrediction]:
         """Run the DSA indexer and convert its local TopK to paged indices."""
         is_generation = forward_args.attention_input_type == AttentionInputType.generation_only
         sparse_backend_args = forward_args.sparse_backend_args
@@ -194,7 +196,7 @@ class DSATrtllmAttention(TrtllmAttention):
                     "DSA KV cache offload runs decode batches only; context requests reach "
                     "an offloading worker through disaggregated KV transfer"
                 )
-            return self._sparse_offload_arena_indices(topk_indices, metadata, forward_args), None
+            return self._sparse_offload_arena_indices(topk_indices, metadata)
 
         local_layer_idx = self.get_local_layer_idx(metadata)
         kv_cache_dtype = getattr(metadata.kv_cache_manager, "dtype", None)
@@ -254,8 +256,10 @@ class DSATrtllmAttention(TrtllmAttention):
                     shared_rows=True,
                 )
             metadata.nvfp4_mla_context_fp8_scratch = scratch
-            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-            return compact_indices, None
+            return SparseAttnPrediction(
+                indices=compact_indices,
+                aux_kv_cache_pool_ptr=scratch.data_ptr(),
+            )
 
         topk_indices_global = self._remap_topk_to_global(topk_indices, metadata, is_generation)
 
@@ -269,11 +273,10 @@ class DSATrtllmAttention(TrtllmAttention):
                 if is_generation
                 else metadata._cached_req_idx_ctx
             )
-            return (
-                mixed_precision_high_row_indices(
+            return SparseAttnPrediction(
+                indices=mixed_precision_high_row_indices(
                     metadata, self, topk_indices, topk_indices_global, requests
                 ),
-                None,
             )
 
         if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4:
@@ -311,21 +314,22 @@ class DSATrtllmAttention(TrtllmAttention):
                 )
             # Static sparse MLA treats indices as offsets from kvPtr. Feed it
             # compact offsets and the FP8 scratch base; TRTLLMGen is unchanged.
-            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-            return compact_indices, None
+            return SparseAttnPrediction(
+                indices=compact_indices,
+                aux_kv_cache_pool_ptr=scratch.data_ptr(),
+            )
 
         if metadata.has_mixed_precision_high_rows:
             raise NotImplementedError(
                 f"No DSA read path for mixed-precision high rows with a {kv_cache_dtype} pool"
             )
-        return topk_indices_global, None
+        return SparseAttnPrediction(indices=topk_indices_global)
 
     def _sparse_offload_arena_indices(
         self,
         topk_indices: torch.Tensor,
         metadata: DSAtrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> torch.Tensor:
+    ) -> SparseAttnPrediction:
         """Fetch this layer's selected history and return its latent arena rows.
 
         The selection holds token ordinals in query order, one query per request.
@@ -371,10 +375,10 @@ class DSATrtllmAttention(TrtllmAttention):
             coverage=state.coverage,
         )
         if state.nvfp4_scratch is None:
-            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = (
-                descriptor.arena_base_addresses[data_index]
+            return SparseAttnPrediction(
+                indices=indices,
+                aux_kv_cache_pool_ptr=descriptor.arena_base_addresses[data_index],
             )
-            return indices
         # The data and scale arenas share their rows, so one index reads both. The
         # gather replaces each arena row with its FP8 scratch row, -1 staying -1.
         data_rows, scale_rows = metadata.kv_cache_manager.get_sparse_latent_nvfp4_arenas(
@@ -390,8 +394,10 @@ class DSATrtllmAttention(TrtllmAttention):
             metadata.kv_cache_manager.mla_kv_cache_residual_dim,
             data_rows.shape[0],
         )
-        forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-        return indices
+        return SparseAttnPrediction(
+            indices=indices,
+            aux_kv_cache_pool_ptr=scratch.data_ptr(),
+        )
 
     def prepare_sparse_write(self, metadata: DSAtrtllmAttentionMetadata) -> None:
         """Overlap this layer's write mapping with its independent projections."""
@@ -580,16 +586,6 @@ class DSATrtllmAttention(TrtllmAttention):
                 return None
 
         return batched[slot]
-
-    def sparse_kv_predict(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        metadata: DSAtrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """No-op KV prediction; DSA uses indexer-based selection instead."""
-        return None, None
 
     def mla_rope_append_paged_kv_assign_q(
         self,

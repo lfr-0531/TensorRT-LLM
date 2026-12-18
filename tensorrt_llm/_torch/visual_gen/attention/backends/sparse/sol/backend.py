@@ -49,7 +49,10 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     PredefinedAttentionMask,
 )
-from tensorrt_llm._torch.attention.backends.sparse.params import BlockSparseForwardInputs
+from tensorrt_llm._torch.attention.backends.sparse.params import (
+    BlockSparseForwardInputs,
+    SparseAttnPrediction,
+)
 from tensorrt_llm._torch.attention.backends.sparse.timestep_phase import graph_phase_for_timestep
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_key
@@ -332,27 +335,21 @@ class SOLTrtllmAttention(TrtllmAttention):
     def __init__(self, *, sparse_params: SolParams | None = None, **kwargs) -> None:
         if not isinstance(sparse_params, SolParams):
             raise TypeError("SOLTrtllmAttention requires SolParams")
-        self.sol_params = sparse_params
-        super().__init__(sparse_params=None, **kwargs)
+        super().__init__(sparse_params=sparse_params, **kwargs)
 
     @property
-    def timestep_cutoff(self) -> Optional[float]:
-        """SOL keeps its parameters outside the core ``sparse_params`` slot."""
+    def sol_params(self) -> SolParams:
+        assert isinstance(self.sparse_params, SolParams)
+        return self.sparse_params
 
-        return self.sol_params.disabled_until_timestep
-
-    @property
-    def dense_layers(self) -> frozenset[int]:
-        return self.sol_params.dense_layers
-
-    def block_sparse_attn_predict(
+    def sparse_attn_predict(
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
         v: Optional[torch.Tensor],
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> BlockSparseForwardInputs | None:
+    ) -> Optional[SparseAttnPrediction]:
         """Return SOL routes for sparse calls and ``None`` for dense calls.
 
         ``q``, ``k``, and ``v`` arrive in the flattened ``[B*S, H*D]`` core
@@ -391,20 +388,23 @@ class SOLTrtllmAttention(TrtllmAttention):
         if unsupported_reason is not None:
             raise ValueError(unsupported_reason)
 
+        sol_params = self.sol_params
         outputs = sol_predictor.predict(
             q,
             k,
             v,
-            tau=self.sol_params.tau,
+            tau=sol_params.tau,
             sm_scale=get_bmm1_scale(self),
-            thresh_type=self.sol_params.thresh_type,
+            thresh_type=sol_params.thresh_type,
         )
-        return BlockSparseForwardInputs(
-            q_block_size=BLOCK_SIZE,
-            kv_block_size=BLOCK_SIZE,
-            exact_block_bits=outputs.exact_block_bits,
-            k_summary=outputs.k_summary,
-            v_summary=outputs.v_summary,
+        return SparseAttnPrediction(
+            block_sparse_inputs=BlockSparseForwardInputs(
+                q_block_size=BLOCK_SIZE,
+                kv_block_size=BLOCK_SIZE,
+                exact_block_bits=outputs.exact_block_bits,
+                k_summary=outputs.k_summary,
+                v_summary=outputs.v_summary,
+            )
         )
 
     @classmethod

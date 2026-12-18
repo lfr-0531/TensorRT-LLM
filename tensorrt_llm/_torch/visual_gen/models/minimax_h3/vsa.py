@@ -17,6 +17,9 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseBackendForwardArgs,
 )
+from tensorrt_llm._torch.visual_gen.attention.backends.sparse.cute_block_sparse import (
+    execute_cute_block_sparse_attention,
+)
 
 
 @dataclass
@@ -24,9 +27,12 @@ class H3VSAMetadata:
     source: torch.Tensor
     inverse: torch.Tensor
     sizes: torch.Tensor
+    sizes_i32: torch.Tensor
     valid_bits: torch.Tensor
     prefix_tiles: int
     sparsity: float
+    even_pair_query_tiles: torch.Tensor
+    even_pair_restore: torch.Tensor
 
 
 _context = ContextVar("h3_vsa", default=None)
@@ -77,61 +83,26 @@ def build_h3_vsa_metadata(segments, sparsity, device):
     inverse = torch.empty(cursor, dtype=torch.long)
     inverse[source[valid]] = torch.arange(source.numel())[valid]
     words = (valid.reshape(-1, 32).long() * (1 << torch.arange(32))).sum(-1)
+    ntiles = len(tiles)
+    query_tiles = list(range(prefix_tiles))
+    if prefix_tiles % 2:
+        query_tiles.append(prefix_tiles - 1)
+    query_tiles.extend(range(prefix_tiles, ntiles))
+    if (ntiles - prefix_tiles) % 2:
+        query_tiles.append(ntiles - 1)
+    restore = torch.arange(ntiles, dtype=torch.long)
+    restore[prefix_tiles:] += prefix_tiles % 2
+    sizes_dev = sizes.to(device)
     return H3VSAMetadata(
         source.to(device),
         inverse.to(device),
-        sizes.to(device),
+        sizes_dev,
+        sizes_dev.to(torch.int32),
         words.to(device=device, dtype=torch.uint32),
         prefix_tiles,
         sparsity,
-    )
-
-
-def _cutedsl_fine(q, k, v, selected, metadata):
-    from ...cute_dsl_kernels.blackwell.video_sparse_attention.interface import (
-        block_sparse_attn_from_indices_cute,
-        is_cute_supported,
-    )
-
-    if not is_cute_supported(q) or q.dtype != k.dtype or q.dtype != v.dtype:
-        raise ValueError(
-            "H3 CUTEDSL VSA requires matching FP16/BF16 tensors with head_dim=128 on Blackwell."
-        )
-    batch, _, heads, _ = q.shape
-    ntiles = metadata.sizes.numel()
-    prefix = metadata.prefix_tiles
-    # Prefix queries are dense; video queries retain the prefix plus selected video tiles.
-    indices = torch.zeros((batch, heads, ntiles, ntiles), device=q.device, dtype=torch.int32)
-    indices[:, :, :prefix] = torch.arange(ntiles, device=q.device, dtype=torch.int32)
-    indices[:, :, prefix:, :prefix] = torch.arange(prefix, device=q.device, dtype=torch.int32)
-    indices[:, :, prefix:, prefix : prefix + selected.shape[-1]] = selected[:, :, prefix:]
-    counts = torch.full(
-        (batch, heads, ntiles), prefix + selected.shape[-1], device=q.device, dtype=torch.int32
-    )
-    counts[:, :, :prefix] = ntiles
-    # The kernel shares a route count across each pair of query tiles. Duplicate
-    # boundary queries so dense and sparse groups each have an even tile count.
-    query_tiles = list(range(prefix))
-    if prefix % 2:
-        query_tiles.append(prefix - 1)
-    query_tiles.extend(range(prefix, ntiles))
-    if (ntiles - prefix) % 2:
-        query_tiles.append(ntiles - 1)
-    query_tiles = torch.tensor(query_tiles, device=q.device)
-    restore = torch.arange(ntiles, device=q.device)
-    restore[prefix:] += prefix % 2
-    queries = q.view(batch, ntiles, 64, heads, -1).index_select(1, query_tiles).flatten(1, 2)
-    fine, _ = block_sparse_attn_from_indices_cute(
-        *[x.transpose(1, 2).contiguous() for x in (queries, k, v)],
-        q2k_idx=indices.index_select(2, query_tiles),
-        q2k_num=counts.index_select(2, query_tiles),
-        variable_block_sizes=metadata.sizes.to(torch.int32),
-    )
-    return (
-        fine.transpose(1, 2)
-        .reshape(batch, -1, 64, heads, q.shape[-1])
-        .index_select(1, restore)
-        .flatten(1, 2)
+        torch.tensor(query_tiles, dtype=torch.long, device=device),
+        restore.to(device),
     )
 
 
@@ -145,6 +116,7 @@ def h3_vsa_attention(q, k, v, gate, metadata, attention, *, backend="TRTLLM"):
         raise ValueError(f"Unsupported H3 VSA backend: {backend}")
     batch, _, heads, dim = q.shape
     ntiles = metadata.sizes.numel()
+    device = q.device
     valid = (metadata.source >= 0).view(1, -1, 1, 1)
 
     def tile_pool(x):
@@ -159,35 +131,85 @@ def h3_vsa_attention(q, k, v, gate, metadata, attention, *, backend="TRTLLM"):
     scores = torch.matmul(qp, kp.transpose(-2, -1)) * dim**-0.5
     coarse = torch.matmul(scores.softmax(-1), vp).transpose(1, 2).to(q.dtype)
     prefix = metadata.prefix_tiles
-    topk = max(1, math.ceil((1 - metadata.sparsity) * (ntiles - prefix)))
-    selected = scores[..., prefix:].topk(topk, dim=-1).indices + prefix
-    if backend == "CUTEDSL":
-        fine = _cutedsl_fine(qt, kt, vt, selected, metadata)
-        fine = fine.index_select(1, metadata.inverse)
-        coarse = coarse.index_select(1, metadata.inverse // 64)
-        return torch.addcmul(fine, coarse, gate)
-    mask = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, selected, True)
-    mask[..., :prefix] = True
-    mask[:, :, :prefix, :] = True
-    counts = mask.sum(-1, dtype=torch.int32)
-    ends = counts.flatten().cumsum(0, dtype=torch.int32).view(batch, heads, -1)
-    starts = ends - counts
-    indptr = torch.cat((starts, ends[..., -1:]), dim=-1).contiguous()
-    indices = mask.nonzero()[:, -1].to(torch.int32).contiguous()
-    routes = BlockSparseForwardInputs(
-        q_block_size=64,
-        kv_block_size=64,
-        max_blocks_per_row=ntiles,
-        block_indptr=indptr,
-        block_indices=indices,
-        kv_valid_bits=metadata.valid_bits[None].expand(batch, -1).contiguous(),
+    body_tiles = ntiles - prefix
+    topk = max(1, math.ceil((1 - metadata.sparsity) * body_tiles))
+    selected_body = (
+        scores[:, :, prefix:, prefix:].topk(topk, dim=-1).indices.to(torch.int32) + prefix
     )
-    fine = attention(
-        qt.flatten(2),
-        kt.flatten(2),
-        vt.flatten(2),
-        sparse_backend_args=SparseBackendForwardArgs(block_sparse_inputs=routes),
-    ).view(batch, ntiles * 64, heads, dim)
+    kv_valid_bits = metadata.valid_bits[None].expand(batch, -1).contiguous()
+
+    if backend == "CUTEDSL":
+        indices = torch.zeros((batch, heads, ntiles, ntiles), dtype=torch.int32, device=device)
+        indices[:, :, :prefix, :] = torch.arange(ntiles, dtype=torch.int32, device=device)
+        indices[:, :, prefix:, :prefix] = torch.arange(prefix, dtype=torch.int32, device=device)
+        indices[:, :, prefix:, prefix : prefix + topk] = selected_body
+        counts = torch.full((batch, heads, ntiles), prefix + topk, dtype=torch.int32, device=device)
+        counts[:, :, :prefix] = ntiles
+        # The CuTe kernel shares a route count across each pair of query tiles. Duplicate
+        # boundary queries so dense and sparse groups each have an even tile count.
+        query_tiles_t = metadata.even_pair_query_tiles
+        paired_routes = BlockSparseForwardInputs(
+            q_block_size=64,
+            kv_block_size=64,
+            max_blocks_per_row=ntiles,
+            block_table=indices.index_select(2, query_tiles_t).contiguous(),
+            block_counts=counts.index_select(2, query_tiles_t).contiguous(),
+            kv_valid_bits=kv_valid_bits,
+            variable_block_sizes=metadata.sizes_i32,
+        )
+        queries = (
+            qt.view(batch, ntiles, 64, heads, dim).index_select(1, query_tiles_t).flatten(1, 2)
+        )
+        fine = execute_cute_block_sparse_attention(queries, kt, vt, paired_routes)
+        fine = (
+            fine.reshape(batch, -1, 64, heads, dim)
+            .index_select(1, metadata.even_pair_restore)
+            .flatten(1, 2)
+        )
+    else:
+        body_row_len = prefix + topk
+        per_head = prefix * ntiles + body_tiles * body_row_len
+        prefix_starts = torch.arange(prefix, dtype=torch.int32, device=device) * ntiles
+        body_starts = (
+            prefix * ntiles
+            + torch.arange(body_tiles + 1, dtype=torch.int32, device=device) * body_row_len
+        )
+        row_starts = torch.cat((prefix_starts, body_starts), dim=0)
+        head_offsets = (
+            torch.arange(batch * heads, dtype=torch.int32, device=device).view(batch, heads, 1)
+            * per_head
+        )
+        block_indptr = (head_offsets + row_starts.view(1, 1, -1)).contiguous()
+        prefix_rows = (
+            torch.arange(ntiles, dtype=torch.int32, device=device)
+            .view(1, 1, 1, ntiles)
+            .expand(batch, heads, prefix, ntiles)
+            .reshape(batch, heads, -1)
+        )
+        prefix_cols = (
+            torch.arange(prefix, dtype=torch.int32, device=device)
+            .view(1, 1, 1, prefix)
+            .expand(batch, heads, body_tiles, prefix)
+        )
+        body_rows = torch.cat((prefix_cols, selected_body.sort(dim=-1).values), dim=-1).reshape(
+            batch, heads, -1
+        )
+        block_indices = torch.cat((prefix_rows, body_rows), dim=-1).reshape(-1).contiguous()
+        routes = BlockSparseForwardInputs(
+            q_block_size=64,
+            kv_block_size=64,
+            max_blocks_per_row=ntiles,
+            block_indptr=block_indptr,
+            block_indices=block_indices,
+            kv_valid_bits=kv_valid_bits,
+            variable_block_sizes=metadata.sizes_i32,
+        )
+        fine = attention(
+            qt.flatten(2),
+            kt.flatten(2),
+            vt.flatten(2),
+            sparse_backend_args=SparseBackendForwardArgs(block_sparse_inputs=routes),
+        ).view(batch, ntiles * 64, heads, dim)
     fine = fine.index_select(1, metadata.inverse)
     coarse = coarse.index_select(1, metadata.inverse // 64)
     return torch.addcmul(fine, coarse, gate)

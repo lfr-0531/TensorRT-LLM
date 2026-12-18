@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field
 from math import ceil
-from typing import Optional
+from typing import Literal, Optional
 
 import torch
 
@@ -60,10 +60,6 @@ class VSAForwardInputs:
     batch_size: int
     seq_len: int
     block_sparse_inputs: Optional[BlockSparseForwardInputs] = field(repr=False)
-    topk_indices: torch.IntTensor = field(repr=False)
-    variable_block_sizes: torch.LongTensor = field(repr=False)
-    cur_topk: int
-    num_cubes: int
     post_context: VSAPostProcessContext = field(repr=False)
 
 
@@ -77,6 +73,8 @@ class _VSARouteBuilder:
         self,
         selected_blocks: torch.Tensor,
         kv_valid_words: torch.Tensor,
+        *,
+        variable_block_sizes: Optional[torch.Tensor] = None,
     ) -> BlockSparseForwardInputs:
         """Build the BSR carrier for one prediction.
 
@@ -85,6 +83,7 @@ class _VSARouteBuilder:
                 KV cube per query cube, in any order within a row.
             kv_valid_words: ``[words]`` uint32 packed valid-token mask of the padded
                 sequence, shared by every batch entry.
+            variable_block_sizes: Optional ``[kv_blocks]`` valid token counts per cube.
         """
         batch_size, num_kv_heads, num_q_blocks, blocks_per_row = map(int, selected_blocks.shape)
         key = (selected_blocks.device, batch_size, num_kv_heads, num_q_blocks, blocks_per_row)
@@ -99,6 +98,7 @@ class _VSARouteBuilder:
             block_indptr=block_indptr,
             block_indices=sort_last_dim(selected_blocks).reshape(-1),
             kv_valid_bits=kv_valid_words.unsqueeze(0).expand(batch_size, -1).contiguous(),
+            variable_block_sizes=variable_block_sizes,
         )
 
     def _build_block_indptr(
@@ -194,7 +194,7 @@ class VSAPredictor:
         gate_compress: Optional[torch.Tensor],
         gate_fine: Optional[torch.Tensor],
         use_sparse_fine: bool,
-        produce_block_sparse_inputs: bool,
+        route_format: Literal["bsr", "table"] = "bsr",
         metadata: Optional[VSAMetadata] = None,
     ) -> VSAForwardInputs:
         """Predict routes, effective QKV, and the shared post-process context."""
@@ -206,6 +206,8 @@ class VSAPredictor:
             raise ValueError("VSA requires self-attention with matching Q and KV sequence lengths.")
         if tuple(q.shape[:2]) != (batch_size, seq_len):
             raise ValueError("VSA batch_size and seq_len must match the compact QKV tensors.")
+        if route_format not in ("bsr", "table"):
+            raise ValueError(f"Unsupported VSA route_format: {route_format!r}")
 
         metadata = metadata or self.get_metadata()
         num_cubes = metadata.num_cubes
@@ -224,18 +226,31 @@ class VSAPredictor:
         coarse_scores = torch.einsum("bnhd,bmhd->bhnm", q_coarse, k_coarse) * q.shape[-1] ** -0.5
         coarse_probs = coarse_scores.softmax(dim=-1)
         coarse_output = torch.einsum("bhnm,bmhd->bnhd", coarse_probs, v_coarse)
-        # BSR routes are re-sorted by cube index, so their value order is not needed; other
-        # consumers keep receiving the selected cubes in descending probability order.
-        topk_indices = coarse_probs.topk(
-            cur_topk, dim=-1, sorted=not produce_block_sparse_inputs
-        ).indices.to(torch.int32)
 
         block_sparse_inputs = None
-        if use_sparse_fine and produce_block_sparse_inputs:
-            block_sparse_inputs = self._route_builder.from_selected_blocks(
-                topk_indices,
-                metadata.kv_valid_words,
-            )
+        if use_sparse_fine:
+            # BSR routes are re-sorted by cube index, so value order is not needed; table
+            # consumers keep receiving the selected cubes in descending probability order.
+            topk_indices = coarse_probs.topk(
+                cur_topk, dim=-1, sorted=(route_format == "table")
+            ).indices.to(torch.int32)
+            if route_format == "bsr":
+                block_sparse_inputs = self._route_builder.from_selected_blocks(
+                    topk_indices,
+                    metadata.kv_valid_words,
+                    variable_block_sizes=metadata.variable_block_sizes_i32,
+                )
+            else:
+                block_sparse_inputs = BlockSparseForwardInputs(
+                    q_block_size=VSA_BLOCK_SIZE,
+                    kv_block_size=VSA_BLOCK_SIZE,
+                    max_blocks_per_row=cur_topk,
+                    block_table=topk_indices,
+                    kv_valid_bits=metadata.kv_valid_words.unsqueeze(0)
+                    .expand(batch_size, -1)
+                    .contiguous(),
+                    variable_block_sizes=metadata.variable_block_sizes_i32,
+                )
 
         return VSAForwardInputs(
             q=q_tiled if use_sparse_fine else q,
@@ -244,10 +259,6 @@ class VSAPredictor:
             batch_size=batch_size,
             seq_len=metadata.padded_seq_length if use_sparse_fine else seq_len,
             block_sparse_inputs=block_sparse_inputs,
-            topk_indices=topk_indices,
-            variable_block_sizes=metadata.variable_block_sizes,
-            cur_topk=cur_topk,
-            num_cubes=num_cubes,
             post_context=VSAPostProcessContext(
                 coarse_output=coarse_output,
                 gate_compress=gate_compress,

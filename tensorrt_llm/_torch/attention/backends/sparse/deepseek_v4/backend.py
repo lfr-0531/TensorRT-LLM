@@ -15,7 +15,7 @@
 
 import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -38,6 +38,7 @@ from ..mixed_precision_high_rows import (
     overlay_mixed_precision_high_rows,
 )
 from ..offload import NVFP4_SCRATCH_TAIL_ROWS
+from ..params import SparseAttnPrediction
 from .cache_manager import get_token_bytes
 from .compressor import Compressor
 from .indexer import DeepseekV4Indexer
@@ -201,42 +202,6 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             if self.use_fp8_ds_mla:
                 self.compressor.enable_footer_scale_cache()
 
-    def _prepare_sparse_forward_args(
-        self,
-        metadata: DeepseekV4TrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> AttentionForwardArgs:
-        attention_input_type = forward_args.attention_input_type
-        if attention_input_type == AttentionInputType.context_only:
-            start_idx = 0
-            end_idx = metadata.num_ctx_tokens
-        elif attention_input_type == AttentionInputType.generation_only:
-            start_idx = metadata.num_ctx_tokens
-            end_idx = metadata.num_tokens
-        else:
-            start_idx = 0
-            end_idx = metadata.num_tokens
-
-        sparse_args = replace(forward_args.sparse_runtime_params)
-        sparse_args.sparse_attn_kv_lens = metadata.sparse_mla_topk_lens[self.compress_ratio][
-            start_idx:end_idx
-        ]
-        if self.compress_ratio == 4 and metadata.sparse_offload_state is not None:
-            descriptor = metadata.sparse_offload_state.layers[self.layer_idx]
-            sparse_args.aux_kv_cache_pool_ptr = descriptor.arena_base_addresses[
-                descriptor.data_buffer_index
-            ]
-        elif self.compress_ratio > 1:
-            sparse_args.aux_kv_cache_pool_ptr = metadata.sparse_mla_base_ptrs[self.compress_ratio]
-        else:
-            sparse_args.aux_kv_cache_pool_ptr = None
-
-        metadata.num_sparse_topk = (
-            self.sparse_attention_config.window_size
-            + metadata.max_compressed_indices[self.compress_ratio]
-        )
-        return replace(forward_args, sparse_runtime_params=sparse_args)
-
     def forward(
         self,
         q: torch.Tensor,
@@ -252,7 +217,6 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             if forward_args.attention_sinks is None:
                 forward_args = replace(forward_args, attention_sinks=attn_sink.data)
 
-        forward_args = self._prepare_sparse_forward_args(metadata, forward_args)
         return super().forward(q, k, v, metadata, forward_args=forward_args)
 
     def _unit_scale(self, like: torch.Tensor) -> torch.Tensor:
@@ -267,13 +231,19 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: DeepseekV4TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Optional[SparseAttnPrediction]:
         """Convert local indices (SWA + compressed) to global pool indices."""
         layer_idx = self.layer_idx
         kv_cache_manager = metadata.kv_cache_manager
         attention_input_type = forward_args.attention_input_type
+
+        metadata.num_sparse_topk = (
+            self.sparse_attention_config.window_size
+            + metadata.max_compressed_indices[self.compress_ratio]
+        )
 
         swa_pool_base_ptr = metadata.sparse_mla_base_ptrs[1]
 
@@ -302,6 +272,11 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         else:
             start_idx = 0
             end_idx = metadata.num_tokens
+
+        kv_lens = metadata.sparse_mla_topk_lens[self.compress_ratio][start_idx:end_idx]
+        aux_kv_cache_pool_ptr: Optional[int] = (
+            metadata.sparse_mla_base_ptrs[self.compress_ratio] if self.compress_ratio > 1 else None
+        )
 
         # Use global req_id directly
         req_id = metadata.req_idx_per_token[start_idx:end_idx]
@@ -361,9 +336,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                         compressed_coverage=sparse_state.coverage,
                     )
                     compress_pool_base_ptr = descriptor.arena_base_addresses[data_index]
-                    forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = (
-                        compress_pool_base_ptr
-                    )
+                    aux_kv_cache_pool_ptr = compress_pool_base_ptr
             else:
                 compressed_local_indices = metadata.compressed_local_indices_cuda[start_idx:end_idx]
         else:
@@ -433,7 +406,13 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         )
 
         if self.use_fp8_ds_mla:
-            return result
+            swa_indices, extra_indices = result
+            return SparseAttnPrediction(
+                indices=swa_indices,
+                offsets=extra_indices,
+                kv_lens=kv_lens,
+                aux_kv_cache_pool_ptr=aux_kv_cache_pool_ptr,
+            )
         global_indices = result
 
         if (
@@ -451,7 +430,11 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                 global_indices[:, -num_compressed_indices:],
                 req_id,
             )
-            return global_indices, None
+            return SparseAttnPrediction(
+                indices=global_indices,
+                kv_lens=kv_lens,
+                aux_kv_cache_pool_ptr=aux_kv_cache_pool_ptr,
+            )
 
         if self._uses_nvfp4_compress and self.compress_ratio > 1:
             num_compressed_indices = metadata.max_compressed_indices[self.compress_ratio]
@@ -552,15 +535,10 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                 )
             metadata.nvfp4_compress_fp8_scratch = scratch
             global_indices[:, -num_compressed_indices:] = compressed_indices
-            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
+            aux_kv_cache_pool_ptr = scratch.data_ptr()
 
-        return global_indices, None
-
-    def sparse_kv_predict(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        metadata: DeepseekV4TrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        return None, None
+        return SparseAttnPrediction(
+            indices=global_indices,
+            kv_lens=kv_lens,
+            aux_kv_cache_pool_ptr=aux_kv_cache_pool_ptr,
+        )

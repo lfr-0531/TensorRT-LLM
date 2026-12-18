@@ -67,7 +67,8 @@ from .interface import (AttentionBackend, AttentionForwardArgs,
                         RopeParams, merge_attention_forward_args)
 from .mixed_precision_rows import store_mixed_precision_low_rows
 from .sparse.hooks import has_sparse_mla_hooks, prepare_sparse_runtime_params
-from .sparse.params import BlockSparseForwardInputs, SparseParams
+from .sparse.params import (SparseAttnPrediction, SparseKVPrediction,
+                            SparseParams)
 from .sparse.skip_softmax import SkipSoftmaxParams
 from .utils import log_attention_failure_context
 
@@ -3804,41 +3805,41 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Predict sparse KV indices when required by an algorithm."""
-        return None, None
+    ) -> Optional[SparseKVPrediction]:
+        """Predict sparse KV-cache eviction indices when required by an algorithm."""
+        return None
 
-    def block_sparse_attn_predict(
+    def sparse_attn_predict(
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
         v: Optional[torch.Tensor],
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> Optional[BlockSparseForwardInputs]:
-        """Predict the block-sparse routing payload for one attention call.
+    ) -> Optional[SparseAttnPrediction]:
+        """Predict sparse attention routing or thresholds for one attention call.
 
-        The default hands through routes that the attention module predicted
-        before the core forward via ``sparse_backend_args``. Algorithms that
-        predict inside the backend override this method and return ``None``
-        for dense phases.
+        The default forwards precomputed module-side routes carried on
+        ``forward_args.sparse_backend_args`` (``block_sparse_inputs`` or
+        ``topk_indices``) and otherwise delegates to
+        ``self.sparse_params.predict_sparse_attn(forward_args)`` when
+        configured. Algorithms that predict inside the backend override this
+        method and return ``None`` for dense calls.
         """
         backend_args = forward_args.sparse_backend_args
-        if backend_args is None:
-            return None
-        return backend_args.block_sparse_inputs
-
-    def sparse_attn_predict(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        metadata: TrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Predict sparse attention indices when required by an algorithm."""
-        return None, None
+        if backend_args is not None and (
+                backend_args.block_sparse_inputs is not None
+                or backend_args.topk_indices is not None):
+            return SparseAttnPrediction(
+                indices=backend_args.topk_indices,
+                block_sparse_inputs=backend_args.block_sparse_inputs,
+            )
+        if self.sparse_params is not None:
+            return self.sparse_params.predict_sparse_attn(forward_args)
+        return None
 
     def mla_rope_generation(
         self,

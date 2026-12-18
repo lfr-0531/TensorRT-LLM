@@ -324,9 +324,9 @@ def test_sparse_kv_predict(batch_size, num_contexts):
     )
     forward_args = AttentionForwardArgs()
 
-    trtllm_sparse_kv_indices, trtllm_sparse_kv_offsets = trtllm_attn.sparse_kv_predict(
-        qkv, None, trtllm_metadata, forward_args
-    )
+    kv_pred = trtllm_attn.sparse_kv_predict(qkv, None, None, trtllm_metadata, forward_args)
+    trtllm_sparse_kv_indices = kv_pred.indices if kv_pred is not None else None
+    trtllm_sparse_kv_offsets = kv_pred.offsets if kv_pred is not None else None
 
     vanilla_sparse_kv_indices_list = []
     offset = 0
@@ -613,9 +613,9 @@ def test_sparse_attn_predict(batch_size, num_contexts):
                 kt_token_idx += kt_tokens_in_this_block
 
     forward_args = AttentionForwardArgs()
-    trtllm_sparse_attn_indices, trtllm_sparse_attn_offsets = trtllm_attn.sparse_attn_predict(
-        qkv, None, trtllm_metadata, forward_args
-    )
+    attn_pred = trtllm_attn.sparse_attn_predict(qkv, None, None, trtllm_metadata, forward_args)
+    trtllm_sparse_attn_indices = attn_pred.indices if attn_pred is not None else None
+    trtllm_sparse_attn_offsets = attn_pred.offsets if attn_pred is not None else None
 
     vanilla_sparse_attn_indices_list = []
     offset = sum(seq_lens[:num_contexts])  # Skip context tokens

@@ -154,10 +154,12 @@ as an executable integration example.
 
 The generic block-sparse path executes attention over KV blocks that a sparse
 algorithm selects for each KV head. The algorithm hands its routes to the core
-forward through the `block_sparse_attn_predict` hook as
-`BlockSparseForwardInputs`: canonical BSR (`block_indptr` plus `block_indices`)
-or a packed block bitmask, optionally with K/V block summaries so unselected
-blocks contribute a proxy instead of being dropped. Only the block-sparse FMHA
+forward through the unified `sparse_attn_predict` hook as
+`SparseAttnPrediction(block_sparse_inputs=BlockSparseForwardInputs(...))`:
+canonical BSR (`block_indptr` plus `block_indices`), dense block table
+(`block_table` plus optional `block_counts`), or a packed block bitmask,
+optionally with K/V block summaries so unselected blocks contribute a proxy
+instead of being dropped. Only the block-sparse FMHA
 library declares `supports_block_sparse_inputs`, so a request that carries
 routes is never served by a dense kernel. Both the contiguous prefill path,
 used by diffusion models that keep no KV cache, and the paged generation path

@@ -185,7 +185,13 @@ def _contiguous_batch_size(
     """Return the route batch of block-sparse inputs, or the context batch of a dense call."""
     if inputs is None:
         return int(metadata.num_contexts)
-    routes = inputs.block_indptr if inputs.sparse_format == "bsr" else inputs.exact_block_bits
+    if inputs.sparse_format == "bsr":
+        routes = inputs.block_indptr
+    elif inputs.sparse_format == "table":
+        routes = inputs.block_table
+    else:
+        routes = inputs.exact_block_bits
+    assert routes is not None
     return int(routes.shape[0])
 
 
@@ -334,11 +340,16 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
             # for dense attention than Q64/KV256.
             q_block_size, kv_block_size = 128, 128
             max_blocks_per_row = None
+            plan_format: Literal["bsr", "bitmask"] = "bsr"
         else:
             q_block_size, kv_block_size = inputs.q_block_size, inputs.kv_block_size
             max_blocks_per_row = inputs.max_blocks_per_row
             if max_blocks_per_row is None:
-                max_blocks_per_row = math.ceil(kv_capacity / kv_block_size)
+                if inputs.block_table is not None:
+                    max_blocks_per_row = int(inputs.block_table.shape[-1])
+                else:
+                    max_blocks_per_row = math.ceil(kv_capacity / kv_block_size)
+            plan_format = "bitmask" if inputs.sparse_format == "bitmask" else "bsr"
         sage_config, qk_dtype, v_dtype = None, q.dtype, q.dtype
         if sage is not None:
             sage_config, qk_dtype = sage
@@ -360,7 +371,7 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
             qk_dtype=qk_dtype,
             v_dtype=v_dtype,
             use_kv_valid_bits=inputs is not None and inputs.kv_valid_bits is not None,
-            sparse_format="bsr" if inputs is None else inputs.sparse_format,
+            sparse_format=plan_format,
             use_proxy_routes=inputs is not None and inputs.use_proxy_routes,
             sage=sage_config,
             use_block_sparse=inputs is not None,
@@ -401,6 +412,15 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
         if forward_args.cu_q_seqlens is not None or forward_args.cu_kv_seqlens is not None:
             return "packed variable-length Q/KV inputs are not supported"
         inputs = _get_block_sparse_inputs(forward_args)
+        if (
+            inputs is not None
+            and inputs.sparse_format == "table"
+            and inputs.block_counts is not None
+        ):
+            return (
+                "PrimTS block-sparse requires BSR routes or fixed-width block tables "
+                "without per-row block_counts"
+            )
         mask_type = self._get_prims_mask_type(forward_args)
         if inputs is not None and inputs.use_proxy_routes and mask_type != "dense":
             return "block-sparse proxy routes require mask_type='dense'"
@@ -428,8 +448,13 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
     ) -> str | None:
         inputs = _get_block_sparse_inputs(forward_args)
         assert inputs is not None
-        if inputs.sparse_format != "bsr" or inputs.use_proxy_routes:
-            return "paged block-sparse attention only supports BSR exact routes"
+        if inputs.sparse_format not in ("bsr", "table") or inputs.use_proxy_routes:
+            return "paged block-sparse attention only supports BSR or table exact routes"
+        if inputs.sparse_format == "table" and inputs.block_counts is not None:
+            return (
+                "PrimTS block-sparse requires BSR routes or fixed-width block tables "
+                "without per-row block_counts"
+            )
         if forward_args.sage_attn_qk_dtype is not None:
             return "paged block-sparse attention does not support SageAttention"
         if not forward_args.is_fused_qkv:
@@ -529,6 +554,8 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
         forward_args = params.fwd
         inputs = _get_block_sparse_inputs(forward_args)
         assert inputs is not None
+        if inputs.sparse_format == "table":
+            inputs = inputs.to_bsr()
         batch_size = params.num_requests
         seq_len_q = params.input_seq_length
         page_size = params.tokens_per_block
@@ -587,6 +614,8 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
         forward_args: AttentionForwardArgs,
     ) -> None:
         inputs = _get_block_sparse_inputs(forward_args)
+        if inputs is not None and inputs.sparse_format == "table":
+            inputs = inputs.to_bsr()
         assert forward_args.output is not None
         batch_size = _contiguous_batch_size(inputs, metadata)
         query = q.view(batch_size, -1, self.attn.num_heads, self.attn.head_dim)

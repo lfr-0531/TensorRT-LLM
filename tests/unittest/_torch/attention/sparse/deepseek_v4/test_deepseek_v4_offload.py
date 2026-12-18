@@ -553,6 +553,7 @@ def test_attention_uses_arena_base_and_physical_indices_without_host_pages(nvfp4
         sliding_block_tables=torch.zeros(1, 4, 1, 1, dtype=torch.int32),
         compress_block_tables={4: None},
         compressed_kv_lens_cuda={4: torch.tensor([2], dtype=torch.int32)},
+        sparse_mla_topk_lens={4: torch.tensor([12], dtype=torch.int32)},
         max_compressed_indices={4: 8},
         has_mixed_precision_high_rows=False,
     )
@@ -563,7 +564,9 @@ def test_attention_uses_arena_base_and_physical_indices_without_host_pages(nvfp4
         use_fp8_ds_mla=False,
         _uses_nvfp4_compress=nvfp4,
         _nvfp4_compress_scale_quant_orig=torch.ones(1),
-        sparse_attention_config=SimpleNamespace(index_head_dim=128, enable_kv_cache_offload=True),
+        sparse_attention_config=SimpleNamespace(
+            index_head_dim=128, window_size=4, enable_kv_cache_offload=True
+        ),
     )
     args = SimpleNamespace(
         attention_input_type=AttentionInputType.generation_only,
@@ -599,10 +602,11 @@ def test_attention_uses_arena_base_and_physical_indices_without_host_pages(nvfp4
         ) as gather,
     ):
         result = deepseek_v4_backend.DeepseekV4TrtllmAttention.sparse_attn_predict(
-            backend, None, None, metadata, args
+            backend, None, None, None, metadata, args
         )
     manager.fetch_sparse_indices.assert_called_once()
-    assert args.sparse_runtime_params.aux_kv_cache_pool_ptr == (
+    assert result is not None
+    assert result.aux_kv_cache_pool_ptr == (
         state.nvfp4_scratch.data_ptr()
         if nvfp4
         else descriptor.arena_base_addresses[descriptor.data_buffer_index]
@@ -617,14 +621,14 @@ def test_attention_uses_arena_base_and_physical_indices_without_host_pages(nvfp4
     assert converted["compressed_history_lengths"] is state.history_lengths
     assert converted["compressed_batch_rows"] is state.batch_rows
     torch.testing.assert_close(
-        result[0][:, :4], torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
+        result.indices[:, :4], torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
     )
-    torch.testing.assert_close(result[0][:, 4:], expected)
+    torch.testing.assert_close(result.indices[:, 4:], expected)
     assert gather.call_count == int(nvfp4)
     state.write_layer = None
     with pytest.raises(RuntimeError, match="Prepare this layer"):
         deepseek_v4_backend.DeepseekV4TrtllmAttention.sparse_attn_predict(
-            backend, None, None, metadata, args
+            backend, None, None, None, metadata, args
         )
 
 

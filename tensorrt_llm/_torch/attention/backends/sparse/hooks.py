@@ -8,11 +8,10 @@ subclass directly.
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Optional
 
-from .skip_softmax import SkipSoftmaxParams
+from .params import EMPTY_SPARSE_RUNTIME_PARAMS, SparseRuntimeParams
 
 if TYPE_CHECKING:
     import torch
@@ -22,7 +21,6 @@ if TYPE_CHECKING:
     from ...mla import MLA
     from ..interface import AttentionForwardArgs, AttentionMask, AttentionMetadata
     from ..trtllm import TrtllmAttention
-    from .params import SparseRuntimeParams
 
 __all__ = [
     "AttentionSparseHooks",
@@ -235,34 +233,59 @@ def prepare_sparse_runtime_params(
     v: Optional["torch.Tensor"],
     metadata: "AttentionMetadata",
     forward_args: "AttentionForwardArgs",
-) -> "SparseRuntimeParams":
+) -> SparseRuntimeParams:
     """Predict all sparse inputs for one attention call.
 
-    Runs the ``sparse_kv_predict``, ``sparse_attn_predict`` and
-    ``block_sparse_attn_predict`` hooks once each and returns a new
-    ``SparseRuntimeParams`` built from ``forward_args.sparse_runtime_params``
-    plus the hook results. Fields a backend writes into that carrier outside
-    the hooks, such as an auxiliary pool pointer, are carried over. SkipSoftmax
-    backends receive their threshold schedule last.
+    Runs the two orthogonal prediction hooks — ``sparse_kv_predict`` (KV-cache
+    sparsification/eviction) and ``sparse_attn_predict`` (attention-compute
+    routing or dynamic thresholds) — once each and builds a fresh
+    ``SparseRuntimeParams`` strictly from those predictions so reusing
+    ``forward_args`` across layers cannot leak stale sparse state. Dense calls
+    return ``EMPTY_SPARSE_RUNTIME_PARAMS`` without allocating.
     """
-    kv_indices, kv_offsets = backend.sparse_kv_predict(q, k, metadata, forward_args)
-    attn_indices, attn_offsets = backend.sparse_attn_predict(q, k, metadata, forward_args)
-    block_sparse_inputs = backend.block_sparse_attn_predict(q, k, v, metadata, forward_args)
+    kv_prediction = backend.sparse_kv_predict(q, k, v, metadata, forward_args)
+    attn_prediction = backend.sparse_attn_predict(q, k, v, metadata, forward_args)
+
+    if kv_prediction is None and attn_prediction is None:
+        return EMPTY_SPARSE_RUNTIME_PARAMS
+
+    kv_indices = kv_prediction.indices if kv_prediction is not None else None
+    kv_offsets = kv_prediction.offsets if kv_prediction is not None else None
+
+    if attn_prediction is None:
+        return SparseRuntimeParams(
+            sparse_kv_indices=kv_indices,
+            sparse_kv_offsets=kv_offsets,
+        )
+
+    attn_indices = attn_prediction.indices
+    attn_offsets = attn_prediction.offsets
     has_attn_indices = attn_indices is not None or attn_offsets is not None
-    sparse_params = backend.sparse_params
-    runtime_params = replace(
-        forward_args.sparse_runtime_params,
+    if attn_prediction.indices_block_size is not None:
+        indices_block_size = attn_prediction.indices_block_size
+    elif has_attn_indices:
+        indices_block_size = getattr(backend.sparse_params, "indices_block_size", 0)
+    else:
+        indices_block_size = 0
+
+    return SparseRuntimeParams(
         sparse_kv_indices=kv_indices,
         sparse_kv_offsets=kv_offsets,
         sparse_attn_indices=attn_indices,
         sparse_attn_offsets=attn_offsets,
-        sparse_attn_indices_block_size=sparse_params.indices_block_size if has_attn_indices else 0,
-        block_sparse_inputs=block_sparse_inputs,
+        sparse_attn_indices_block_size=indices_block_size,
+        sparse_attn_kv_lens=attn_prediction.kv_lens,
+        aux_kv_cache_pool_ptr=attn_prediction.aux_kv_cache_pool_ptr,
+        max_num_ctas_per_seq_kv=attn_prediction.max_num_ctas_per_seq_kv,
+        block_sparse_inputs=attn_prediction.block_sparse_inputs,
+        threshold_scale_factor_prefill=(
+            attn_prediction.threshold_scale_factor_prefill
+            if attn_prediction.threshold_scale_factor_prefill is not None
+            else 0.0
+        ),
+        threshold_scale_factor_decode=(
+            attn_prediction.threshold_scale_factor_decode
+            if attn_prediction.threshold_scale_factor_decode is not None
+            else 0.0
+        ),
     )
-    if isinstance(sparse_params, SkipSoftmaxParams):
-        runtime_params = sparse_params.scheduler.get_runtime_params(
-            runtime_params=runtime_params,
-            timestep=forward_args.timestep,
-            graph_phase=forward_args.sparse_attn_phase,
-        )
-    return runtime_params

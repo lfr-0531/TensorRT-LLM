@@ -311,11 +311,21 @@ class _StaticSparseMqaGqaAttention(TrtllmAttention):
         self._sparse_attn_indices = sparse_attn_indices
         self._sparse_attn_offsets = sparse_attn_offsets
 
-    def sparse_kv_predict(self, q, k, metadata, forward_args: AttentionForwardArgs):
-        return self._sparse_kv_indices, self._sparse_kv_offsets
+    def sparse_kv_predict(self, q, k, v, metadata, forward_args: AttentionForwardArgs):
+        from tensorrt_llm._torch.attention.backends.sparse.params import SparseKVPrediction
 
-    def sparse_attn_predict(self, q, k, metadata, forward_args: AttentionForwardArgs):
-        return self._sparse_attn_indices, self._sparse_attn_offsets
+        return SparseKVPrediction(
+            indices=self._sparse_kv_indices,
+            offsets=self._sparse_kv_offsets,
+        )
+
+    def sparse_attn_predict(self, q, k, v, metadata, forward_args: AttentionForwardArgs):
+        from tensorrt_llm._torch.attention.backends.sparse.params import SparseAttnPrediction
+
+        return SparseAttnPrediction(
+            indices=self._sparse_attn_indices,
+            offsets=self._sparse_attn_offsets,
+        )
 
 
 @dataclass(kw_only=True)

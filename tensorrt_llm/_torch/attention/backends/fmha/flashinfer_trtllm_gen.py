@@ -54,7 +54,6 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
 )
-from tensorrt_llm._torch.attention.backends.sparse.skip_softmax import SkipSoftmaxParams
 from tensorrt_llm._utils import get_sm_version, torch_dtype_to_binding
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal import thop
@@ -533,7 +532,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
     def can_prewarm(self, config: FmhaPrewarmConfig) -> bool:
         """Check static phase eligibility without allocating request tensors."""
         attn = self.attn
-        if config.helix or self.serves_only_extra_page_sizes() or attn.sparse_params is not None:
+        if config.helix or self.serves_only_extra_page_sizes():
             return False
         if (
             attn.position_embedding_type in (4, 5)
@@ -598,13 +597,6 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
         if not cls.is_environment_available():
-            return False
-
-        has_skip_softmax = isinstance(attn.sparse_params, SkipSoftmaxParams)
-        if has_skip_softmax:
-            logger.debug(
-                "FlashInfer TRTLLM-Gen FMHA is unavailable: skip-softmax attention is enabled."
-            )
             return False
 
         if attn.num_heads <= 0 or attn.num_kv_heads <= 0:
@@ -821,9 +813,6 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
                 "regresses TTFT due to per-layer host overhead."
             )
 
-        sparse_params = attn.sparse_params
-        has_skip_softmax = sparse_params is not None and sparse_params.algorithm == "skip_softmax"
-        has_sparse_attention = sparse_params is not None and not has_skip_softmax
         if fwd.enable_dsv4_epilogue_fusion:
             return False, "trtllm-gen does not support DSv4 epilogue fusion."
         if (
@@ -834,16 +823,15 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             return False, "sage attention."
         if meta.helix_position_offsets is not None:
             return False, "helix parallelism."
-        sparse_kv_indices = fwd.sparse_runtime_params.sparse_kv_indices
-        sparse_attn_indices = fwd.sparse_runtime_params.sparse_attn_indices
+        sparse_runtime = fwd.sparse_runtime_params
         if (
-            (sparse_kv_indices is not None and sparse_kv_indices.numel() > 0)
-            or (sparse_attn_indices is not None and sparse_attn_indices.numel() > 0)
+            sparse_runtime.has_sparse_kv()
+            or sparse_runtime.has_sparse_attn_indices()
+            or sparse_runtime.has_block_sparse_inputs()
             or meta.num_sparse_topk > 0
-            or has_sparse_attention
         ):
             return False, "sparse attention."
-        if has_skip_softmax:
+        if sparse_runtime.has_skip_softmax():
             return False, "skip-softmax attention."
         if fwd.relative_attention_bias is not None:
             return False, "relative attention bias."

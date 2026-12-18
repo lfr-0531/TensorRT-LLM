@@ -322,8 +322,9 @@ def forward_sparse_mla_kvcache_bf16(
     attention_input_type = (
         AttentionInputType.generation_only if is_generation else AttentionInputType.context_only
     )
-    topk_indices_pool, _ = self.mqa.sparse_attn_predict(
+    attn_prediction = self.mqa.sparse_attn_predict(
         q,
+        None,
         None,
         attn_metadata,
         AttentionForwardArgs(
@@ -331,6 +332,7 @@ def forward_sparse_mla_kvcache_bf16(
             sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=indexer_intermediates),
         ),
     )
+    topk_indices_pool = attn_prediction.indices if attn_prediction is not None else None
     assert topk_indices_pool is not None
     attn_metadata._ensure_pool_view_cached()
     kv_cache_pool = attn_metadata._cached_pool_view

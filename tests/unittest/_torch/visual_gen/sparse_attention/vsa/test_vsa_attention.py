@@ -32,6 +32,9 @@ from tensorrt_llm._torch.visual_gen.attention import attention as attention_modu
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import CuTeDSLAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionTensorLayout
+from tensorrt_llm._torch.visual_gen.attention.backends.sparse.cute_block_sparse import (
+    execute_cute_block_sparse_attention,
+)
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import backend as vsa_backend
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import kernels as vsa_kernels
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import predictor as vsa_predictor
@@ -132,7 +135,7 @@ def test_vsa_predictor_produces_sorted_block_inputs_and_effective_tiled_qkv() ->
         gate_compress=torch.zeros_like(q),
         gate_fine=None,
         use_sparse_fine=True,
-        produce_block_sparse_inputs=True,
+        route_format="bsr",
         metadata=metadata,
     )
 
@@ -145,6 +148,144 @@ def test_vsa_predictor_produces_sorted_block_inputs_and_effective_tiled_qkv() ->
     assert block_sparse_inputs.block_indices.tolist() == [0, 1, 0, 1]
     assert block_sparse_inputs.kv_valid_bits.dtype == torch.uint32
     assert block_sparse_inputs.kv_valid_bits.tolist() == [[0xFFFFFFFF, 0xFFFFFFFF, 0xFFFF, 0]]
+    assert block_sparse_inputs.variable_block_sizes is metadata.variable_block_sizes_i32
+
+
+def test_vsa_predictor_produces_table_block_sparse_inputs_for_cutedsl() -> None:
+    predictor = VSAPredictor(num_heads=1)
+    metadata = _make_vsa_metadata()
+    q = torch.randn(2, 80, 1, 8)
+
+    inputs = predictor.predict(
+        q,
+        q,
+        q,
+        batch_size=2,
+        seq_len=80,
+        seq_len_kv=80,
+        attention_mask=PredefinedAttentionMask.FULL,
+        gate_compress=torch.zeros_like(q),
+        gate_fine=None,
+        use_sparse_fine=True,
+        route_format="table",
+        metadata=metadata,
+    )
+
+    block_sparse_inputs = inputs.block_sparse_inputs
+    assert isinstance(block_sparse_inputs, BlockSparseForwardInputs)
+    assert block_sparse_inputs.sparse_format == "table"
+    assert block_sparse_inputs.kv_valid_bits.is_contiguous()
+    q2k_idx, q2k_num = block_sparse_inputs.to_dense_table()
+    assert torch.equal(q2k_idx, block_sparse_inputs.block_table)
+    assert q2k_num.tolist() == [[[2, 2]], [[2, 2]]]
+    assert block_sparse_inputs.variable_block_sizes is metadata.variable_block_sizes_i32
+
+
+def test_execute_cute_block_sparse_attention_validates_invariants() -> None:
+    q = torch.randn(1, 128, 2, 16)
+    table = torch.zeros((1, 2, 2, 1), dtype=torch.int32)
+    valid_routes = BlockSparseForwardInputs(
+        q_block_size=64,
+        kv_block_size=64,
+        max_blocks_per_row=1,
+        block_table=table,
+        variable_block_sizes=torch.tensor([64, 64], dtype=torch.int32),
+    )
+    captured = {}
+
+    def fake_kernel(q_hnd, k_hnd, v_hnd, *, q2k_idx, q2k_num, variable_block_sizes):
+        captured.update(
+            q_shape=q_hnd.shape,
+            q2k_idx=q2k_idx,
+            q2k_num=q2k_num,
+            variable_block_sizes=variable_block_sizes,
+        )
+        return q_hnd, torch.zeros((q_hnd.shape[0], q_hnd.shape[1], q_hnd.shape[2]))
+
+    out = execute_cute_block_sparse_attention(q, q, q, valid_routes, kernel_fn=fake_kernel)
+    assert out.shape == q.shape
+    assert captured["q_shape"] == (1, 2, 128, 16)
+    assert captured["q2k_num"].tolist() == [[[1, 1], [1, 1]]]
+
+    # Query and KV lengths may differ (e.g. duplicated query tile pairs for even-pair alignment).
+    longer_q = torch.randn(1, 256, 2, 16)
+    longer_routes = BlockSparseForwardInputs(
+        q_block_size=64,
+        kv_block_size=64,
+        max_blocks_per_row=1,
+        block_table=torch.zeros((1, 2, 4, 1), dtype=torch.int32),
+        block_counts=torch.ones((1, 2, 4), dtype=torch.int32),
+        variable_block_sizes=torch.tensor([64, 64], dtype=torch.int32),
+    )
+    out_longer = execute_cute_block_sparse_attention(
+        longer_q, q, q, longer_routes, kernel_fn=fake_kernel
+    )
+    assert out_longer.shape == longer_q.shape
+
+    with pytest.raises(ValueError, match="64x64"):
+        execute_cute_block_sparse_attention(
+            q,
+            q,
+            q,
+            BlockSparseForwardInputs(
+                q_block_size=32,
+                kv_block_size=64,
+                max_blocks_per_row=1,
+                block_table=torch.zeros((1, 2, 4, 1), dtype=torch.int32),
+            ),
+            kernel_fn=fake_kernel,
+        )
+    with pytest.raises(ValueError, match="proxy summary"):
+        execute_cute_block_sparse_attention(
+            q,
+            q,
+            q,
+            BlockSparseForwardInputs(
+                q_block_size=64,
+                kv_block_size=64,
+                max_blocks_per_row=1,
+                block_table=table,
+                k_summary=torch.zeros((1, 2, 2, 16)),
+                v_summary=torch.zeros((1, 2, 2, 16)),
+            ),
+            kernel_fn=fake_kernel,
+        )
+    with pytest.raises(ValueError, match="divisible by 64"):
+        execute_cute_block_sparse_attention(
+            torch.randn(1, 80, 2, 16),
+            torch.randn(1, 80, 2, 16),
+            torch.randn(1, 80, 2, 16),
+            valid_routes,
+            kernel_fn=fake_kernel,
+        )
+    with pytest.raises(ValueError, match="even number of query tiles"):
+        execute_cute_block_sparse_attention(
+            torch.randn(1, 192, 2, 16),
+            torch.randn(1, 192, 2, 16),
+            torch.randn(1, 192, 2, 16),
+            BlockSparseForwardInputs(
+                q_block_size=64,
+                kv_block_size=64,
+                max_blocks_per_row=1,
+                block_table=torch.zeros((1, 2, 3, 1), dtype=torch.int32),
+                block_counts=torch.ones((1, 2, 3), dtype=torch.int32),
+            ),
+            kernel_fn=fake_kernel,
+        )
+    with pytest.raises(ValueError, match="variable_block_sizes"):
+        execute_cute_block_sparse_attention(
+            q,
+            q,
+            q,
+            BlockSparseForwardInputs(
+                q_block_size=64,
+                kv_block_size=64,
+                max_blocks_per_row=1,
+                block_table=table,
+                variable_block_sizes=torch.tensor([64], dtype=torch.int32),
+            ),
+            kernel_fn=fake_kernel,
+        )
 
 
 def test_vsa_predictor_dense_fallback_keeps_compact_qkv_and_no_block_inputs() -> None:
@@ -165,7 +306,7 @@ def test_vsa_predictor_dense_fallback_keeps_compact_qkv_and_no_block_inputs() ->
         gate_compress=torch.zeros_like(q),
         gate_fine=None,
         use_sparse_fine=False,
-        produce_block_sparse_inputs=False,
+        route_format="table",
         metadata=metadata,
     )
 
@@ -194,7 +335,7 @@ def test_vsa_shared_post_process_restores_shape_and_applies_gates() -> None:
         gate_compress=gate_compress,
         gate_fine=gate_fine,
         use_sparse_fine=False,
-        produce_block_sparse_inputs=False,
+        route_format="table",
         metadata=metadata,
     )
     fine_output = torch.randn_like(q)
@@ -609,7 +750,7 @@ def test_vsa_predictor_kernels_match_torch_fallback(monkeypatch: pytest.MonkeyPa
         "gate_compress": gate,
         "gate_fine": gate,
         "use_sparse_fine": True,
-        "produce_block_sparse_inputs": True,
+        "route_format": "bsr",
         "metadata": metadata,
     }
 
@@ -662,7 +803,7 @@ def test_vsa_predictor_replays_inside_cuda_graph() -> None:
             gate_compress=gate,
             gate_fine=None,
             use_sparse_fine=True,
-            produce_block_sparse_inputs=True,
+            route_format="bsr",
             metadata=metadata,
         )
         return vsa_backend.vsa_post_process(

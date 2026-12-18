@@ -267,13 +267,20 @@ shape in VisualGen, whose layers share a shape-keyed metadata cache. Layers
 that share a metadata object execute serially, so they never run a planned
 wrapper concurrently.
 
-`TrtllmAttention.block_sparse_attn_predict(q, k, v, metadata, forward_args)`
-is the backend hook that produces this payload; `prepare_sparse_runtime_params`
-calls it even when the backend has no `SparseParams`. The default hands through
-`SparseBackendForwardArgs.block_sparse_inputs`, which lets an attention module
-predict routes before the core forward and pass the complete payload in
-`AttentionForwardArgs.sparse_backend_args`. Algorithms that predict inside the
-backend override the hook and return `None` for dense phases.
+`TrtllmAttention.sparse_attn_predict(q, k, v, metadata, forward_args)`
+is the unified attention prediction hook that produces `SparseAttnPrediction`
+(carrying index/offset routes, `BlockSparseForwardInputs`, skip-softmax
+thresholds, or auxiliary pool metadata); `prepare_sparse_runtime_params` calls
+both `sparse_kv_predict` and `sparse_attn_predict` even when the backend has no
+`SparseParams`. The default `sparse_attn_predict` hands through
+`SparseBackendForwardArgs.block_sparse_inputs` / `topk_indices` (and delegates
+threshold scheduling to `SparseParams.predict_sparse_attn`), which lets an
+attention module predict routes before the core forward and pass the complete
+payload in `AttentionForwardArgs.sparse_backend_args`. Algorithms that predict
+inside the backend override `sparse_attn_predict` and return `None` for dense
+phases; dense FMHA libraries gate on runtime `SparseRuntimeParams.is_sparse()`
+rather than static `attn.sparse_params`, so dense layers and dense timestep
+phases automatically fall back to dense FMHA.
 
 The core library owns this general planning, validation, and execution
 contract. Algorithm integrations own the surrounding lifecycle: prediction

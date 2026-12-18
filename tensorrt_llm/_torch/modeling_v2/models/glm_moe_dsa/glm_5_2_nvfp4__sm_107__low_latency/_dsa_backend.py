@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import os
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 
@@ -17,6 +17,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseAttnPrediction
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -104,9 +105,10 @@ class Glm52DSAAttention(TrtllmAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: DSAtrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Optional[SparseAttnPrediction]:
         """Run the DSA indexer and convert its local TopK to paged indices."""
         is_generation = forward_args.attention_input_type == AttentionInputType.generation_only
         sparse_backend_args = forward_args.sparse_backend_args
@@ -132,7 +134,7 @@ class Glm52DSAAttention(TrtllmAttention):
 
         topk_indices_global = self._remap_topk_to_global(topk_indices, metadata, is_generation)
 
-        return topk_indices_global, None
+        return SparseAttnPrediction(indices=topk_indices_global)
 
     def _remap_topk_to_global(
         self,
@@ -217,16 +219,6 @@ class Glm52DSAAttention(TrtllmAttention):
                 return None
 
         return batched[slot]
-
-    def sparse_kv_predict(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        metadata: DSAtrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """No-op KV prediction; DSA uses indexer-based selection instead."""
-        return None, None
 
     def mla_rope_append_paged_kv_assign_q(
         self,

@@ -1342,8 +1342,9 @@ class DecodeTarget:
             indexer._update_k_cache(
                 indexer_intermediates[1], indexer_intermediates[2], attn_metadata
             )
-        indices, _ = mqa.sparse_attn_predict(
+        attn_prediction = mqa.sparse_attn_predict(
             hidden_states[:num_tokens],
+            None,
             None,
             attn_metadata,
             AttentionForwardArgs(
@@ -1353,6 +1354,7 @@ class DecodeTarget:
                 ),
             ),
         )
+        indices = attn_prediction.indices if attn_prediction is not None else None
         sparse_mla_flash_decode(
             q_heads,
             kv_pool,

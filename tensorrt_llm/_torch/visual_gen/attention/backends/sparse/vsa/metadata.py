@@ -102,6 +102,7 @@ class VSAMetadata:
     num_cubes: int
     padded_seq_length: int
     variable_block_sizes: torch.LongTensor
+    variable_block_sizes_i32: torch.IntTensor
     tile_source_index: torch.LongTensor
     untile_idx: torch.LongTensor
     kv_valid_words: torch.Tensor
@@ -111,6 +112,7 @@ class _VSAShapeMetadata(TypedDict):
     num_cubes: int
     padded_seq_length: int
     variable_block_sizes: torch.LongTensor
+    variable_block_sizes_i32: torch.IntTensor
     tile_source_index: torch.LongTensor
     untile_idx: torch.LongTensor
     kv_valid_words: torch.Tensor
@@ -169,6 +171,7 @@ class VSAMetadataBuilder:
             num_cubes=num_cubes,
             padded_seq_length=padded_seq_length,
             variable_block_sizes=variable_block_sizes,
+            variable_block_sizes_i32=variable_block_sizes.to(torch.int32),
             tile_source_index=tile_source_index,
             untile_idx=untile_idx,
             kv_valid_words=_pack_valid_slots(tile_source_index >= 0),

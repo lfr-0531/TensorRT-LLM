@@ -88,9 +88,8 @@ def _make_backend(params: SolParams, *, layer_idx: int = 1) -> SOLTrtllmAttentio
     backend.head_dim = 128
     backend.q_scaling = 1.0
     backend.quant_attention_config = None
-    backend.sparse_params = None
+    backend.sparse_params = params
     backend._fmha_manager = SimpleNamespace(fmha_libs=[object.__new__(PrimsTSBlockSparseFmha)])
-    backend.sol_params = params
     backend.is_dense_layer = layer_idx in params.dense_layers
     backend.metadata = TrtllmAttentionMetadata(
         device=torch.device("cpu"), attention_metadata_state={}
@@ -121,7 +120,7 @@ def _predict(
 ) -> BlockSparseForwardInputs | None:
     """Invoke the core prediction hook the way the core forward does."""
 
-    return backend.block_sparse_attn_predict(
+    prediction = backend.sparse_attn_predict(
         _flatten(q),
         _flatten(k),
         _flatten(v),
@@ -132,6 +131,7 @@ def _predict(
             sparse_attn_phase=backend._sparse_attn_phase(timestep),
         ),
     )
+    return prediction.block_sparse_inputs if prediction is not None else None
 
 
 def _forward(
@@ -253,6 +253,7 @@ def test_sol_config_lowers_and_factory_initializes_backend(monkeypatch) -> None:
         self.layer_idx = kwargs["layer_idx"]
         self.head_dim = kwargs["head_dim"]
         self.q_scaling = 1.0
+        self.sparse_params = kwargs.get("sparse_params")
 
     monkeypatch.setattr(TrtllmAttention, "__init__", _base_init)
     attention_config = AttentionConfig(
@@ -285,12 +286,28 @@ def test_sol_config_lowers_and_factory_initializes_backend(monkeypatch) -> None:
     assert isinstance(backend, SOLTrtllmAttention)
     assert backend.sol_params is params
     assert not hasattr(backend, "predictor")
-    assert base_kwargs["sparse_params"] is None
+    assert base_kwargs["sparse_params"] is params
     assert "_enable_sparse_workflow" not in SOLTrtllmAttention.__dict__
     assert "_should_use_sparse_workflow" not in SOLTrtllmAttention.__dict__
     assert not backend.support_fused_qkv()
     assert "forward" not in SOLTrtllmAttention.__dict__
-    assert "block_sparse_attn_predict" in SOLTrtllmAttention.__dict__
+    assert "sparse_attn_predict" in SOLTrtllmAttention.__dict__
+    assert "block_sparse_attn_predict" not in SOLTrtllmAttention.__dict__
+
+
+@_CPU_ONLY
+def test_sol_backend_keeps_sparse_params_for_wrapper_guards() -> None:
+    params = SolParams(tau=1.0, disabled_until_timestep=0.6, dense_layers=frozenset({0, 2}))
+    backend = _make_backend(params, layer_idx=1)
+
+    assert backend.sparse_params is params
+    assert backend.sol_params is params
+    assert backend.timestep_cutoff == 0.6
+    assert backend.dense_layers == frozenset({0, 2})
+    assert not backend.support_kv_cache()
+    q = _bshd()
+    with pytest.raises(ValueError, match="dense self-attention"):
+        _forward(backend, q, q, q, discard_padded_queries=True, valid_seq_len=q.shape[1])
 
 
 @_CPU_ONLY
@@ -305,6 +322,7 @@ def test_sol_sparse_decision_shares_compiled_code_across_layers(monkeypatch) -> 
         self.layer_idx = kwargs["layer_idx"]
         self.head_dim = kwargs["head_dim"]
         self.q_scaling = 1.0
+        self.sparse_params = kwargs.get("sparse_params")
 
     monkeypatch.setattr(CoreTrtllmAttention, "__init__", _core_init)
     params = SolParams(dense_layers=frozenset({0}))

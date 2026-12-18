@@ -118,10 +118,16 @@ The shared `AttentionOp` path is built around three layers:
 <p align="center"><sub><em>Figure 1: Framework support for sparse attention in TensorRT LLM.</em></sub></p>
 
 Hook-based `TrtllmAttention` implementations supply `sparse_kv_predict` /
-`sparse_attn_predict` and reuse the shared `AttentionOp` stack. Algorithms that
-select whole KV blocks instead supply `block_sparse_attn_predict`; their routes
-bypass `AttentionOp` and run on the generic block-sparse FMHA described in the
-[feature guide](../features/sparse-attention.md#block-sparse-mha-mqa-gqa). RocketKV's
+`sparse_attn_predict` returning typed `SparseKVPrediction` /
+`SparseAttnPrediction` payloads that `prepare_sparse_runtime_params` lowers into
+a single per-call `SparseRuntimeParams` carrier. Algorithms selecting token or
+page indices reuse the shared `AttentionOp` stack (or dedicated sparse FMHA
+libraries), while
+algorithms selecting whole KV blocks populate
+`SparseAttnPrediction.block_sparse_inputs` and execute on the generic
+block-sparse FMHA described in the
+[feature guide](../features/sparse-attention.md#block-sparse-mha-mqa-gqa) (or
+the shared VisualGen CuTe DSL block-sparse executor). RocketKV's
 `VanillaAttention` implementation instead uses per-request Python hooks. A
 dedicated backend can implement sparse computation directly; MiniMax-M3's
 default Triton backend follows this model. Different attention layers within a
@@ -168,45 +174,57 @@ for ownership, hardware/shape limits, replay flags and accuracy validation.
 
 ### Prediction hooks
 
-`TrtllmAttention`-based sparse backends expose three prediction methods that
-algorithm-specific subclasses override:
+`TrtllmAttention`-based sparse backends expose two orthogonal prediction hooks
+that algorithm-specific subclasses override:
 
 ```python
-sparse_kv_indices, sparse_kv_offsets = self.sparse_kv_predict(q, k, metadata, forward_args)
-sparse_attn_indices, sparse_attn_offsets = self.sparse_attn_predict(q, k, metadata, forward_args)
-block_sparse_inputs = self.block_sparse_attn_predict(q, k, v, metadata, forward_args)
+kv_pred = self.sparse_kv_predict(q, k, v, metadata, forward_args)      # -> Optional[SparseKVPrediction]
+attn_pred = self.sparse_attn_predict(q, k, v, metadata, forward_args)  # -> Optional[SparseAttnPrediction]
 ```
 
-`prepare_sparse_runtime_params` in `sparse/hooks.py` runs all three hooks once
-per call regardless of whether the backend carries `SparseParams`, applies the
-SkipSoftmax threshold schedule when the backend carries `SkipSoftmaxParams`,
-and returns a new per-call `SparseRuntimeParams` built from the caller's
-`AttentionForwardArgs.sparse_runtime_params` plus the hook results. The core
-forward assigns the returned carrier back to that field before FMHA dispatch.
-Backends that need runtime state outside the three hooks (DSA's auxiliary pool
-pointer, DeepSeek-V4's per-token KV lengths) write it into the caller's carrier
-before or inside their hooks, and `prepare_sparse_runtime_params` carries those
-fields over.
-`AttentionForwardArgs.sparse_backend_args` carries
-algorithm inputs from the module to the backend, while
+`prepare_sparse_runtime_params` in `sparse/hooks.py` runs both hooks once per
+call regardless of whether the backend carries `SparseParams`, and builds a
+fresh per-call `SparseRuntimeParams` strictly from the typed prediction outputs
+(`SparseKVPrediction` and `SparseAttnPrediction`), or returns the shared empty
+`EMPTY_SPARSE_RUNTIME_PARAMS` singleton without allocating on dense calls so
+reusing `forward_args` across layers never leaks stale sparse state. The core
+forward assigns the returned carrier back to `forward_args.sparse_runtime_params`
+before FMHA dispatch. All sparse routing state — token/page indices and offsets,
+per-token KV lengths, auxiliary pool pointers, CTA limits, SkipSoftmax thresholds,
+and `BlockSparseForwardInputs` — is returned explicitly through
+`SparseAttnPrediction` instead of mutating `forward_args.sparse_runtime_params`
+by side effect. `AttentionForwardArgs.sparse_backend_args` carries algorithm
+inputs from the module to the backend, while
 `AttentionForwardArgs.sparse_runtime_params` carries the complete lowered state
-from the backend through FMHA dispatch to `AttentionOp`.
+from the backend through FMHA dispatch to the selected FMHA library or
+`AttentionOp`.
+
+`SparseRuntimeParams` exposes runtime route predicates (`has_sparse_kv()`,
+`has_sparse_attn_indices()`, `has_block_sparse_inputs()`, `has_skip_softmax()`,
+`is_sparse()`). FMHA eligibility checks and cache keys consult this per-call
+runtime state rather than static `attn.sparse_params`, so any backend whose
+`sparse_attn_predict` returns `None` (dense layers, dense denoising timesteps,
+or short sequences) automatically executes on dense FMHA.
 
 `SparseRuntimeParams.block_sparse_inputs` is the nested carrier for optional,
-algorithm-neutral `BlockSparseForwardInputs`. `Fmha.is_supported()` rejects a
-request that carries routes for every library that does not declare
-`supports_block_sparse_inputs`, so a dense kernel never silently ignores them;
-the selected block-sparse FMHA then validates and consumes the field. `AttentionForwardArgs` defaults
-the field to an empty `SparseRuntimeParams()`; the core forward always
-overwrites it with the carrier prepared for the current call.
+algorithm-neutral `BlockSparseForwardInputs` supporting canonical BSR, packed
+exact bitmask (with optional proxy summaries), and dense block-table routes
+with shared `from_block_mask()`, `to_bsr()`, and `to_dense_table()` helpers.
+`Fmha.is_supported()` rejects a request that carries routes for every library
+that does not declare `supports_block_sparse_inputs`, so a dense kernel never
+silently ignores them; the selected block-sparse FMHA then validates and
+consumes the field. `AttentionForwardArgs` defaults the field to an empty
+`SparseRuntimeParams()`; the core forward always overwrites it with the carrier
+prepared for the current call.
 
-`block_sparse_attn_predict` runs even when the backend has no `SparseParams`.
-Its default implementation hands through
-`SparseBackendForwardArgs.block_sparse_inputs`, so an attention module that
-predicts routes before the core forward only needs to place the complete
-payload in `sparse_backend_args`. Algorithms that predict inside the backend
-override the hook, read `metadata` for the batch layout and `forward_args` for
-per-call state such as `timestep`, and return `None` for dense phases.
+The default `sparse_attn_predict` runs even when the backend has no
+`SparseParams`. It hands through `SparseBackendForwardArgs.block_sparse_inputs`
+and `topk_indices`, and delegates threshold scheduling (such as SkipSoftmax) to
+`SparseParams.predict_sparse_attn(forward_args)`. Modules that predict routes
+before the core forward only need to place their payload in
+`sparse_backend_args`. Algorithms that predict inside the backend override
+`sparse_attn_predict`, read `q`, `k`, `v`, `metadata`, and `forward_args`, and
+return `None` for dense phases.
 
 The core contract owns this runtime transport and general block-sparse FMHA
 execution. Algorithm integrations own their prediction policy, effective Q/K/V
@@ -312,60 +330,57 @@ the bottom of the file.
 ### 2. Prediction module
 
 Create a new backend class inheriting from `TrtllmAttention` in
-`tensorrt_llm/_torch/attention/backends/sparse/`. Override one or more of the
-three prediction methods. A `VanillaAttention` implementation instead overrides
+`tensorrt_llm/_torch/attention/backends/sparse/`. Override one or both of the
+two prediction hooks. A `VanillaAttention` implementation instead overrides
 `_single_request_sparse_kv_predict` and
 `_single_request_sparse_attn_predict` with its per-request Python contract.
 
-**`sparse_kv_predict(self, q, k, metadata, forward_args)`**
+**`sparse_kv_predict(self, q, k, v, metadata, forward_args) -> Optional[SparseKVPrediction]`**
 
-- **Behavior**: return the indices of tokens to retain in the KV cache.
-- **Outputs**:
-  - `sparse_kv_indices`: shape `(nHeads, nTokens)` — token indices on
+- **Behavior**: return a `SparseKVPrediction` specifying the tokens to retain
+  in the KV cache, or `None` if no KV eviction runs on this call.
+- **Fields**:
+  - `indices`: shape `(nHeads, nTokens)` — token indices on
     the sequence dimension, where `nHeads` is the number of KV heads
     and `nTokens` is the total selected tokens across the batch.
-  - `sparse_kv_offsets`: shape `(nBatch + 1)` — sample boundaries; the
+  - `offsets`: shape `(nBatch + 1)` — sample boundaries; the
     indices for head `h` and sample `n` are
-    `sparse_kv_indices[h, sparse_kv_offsets[n]:sparse_kv_offsets[n+1]]`.
+    `indices[h, offsets[n]:offsets[n+1]]`.
 - **Constraint**: indices must be **sorted** so the post-attention
   in-place gather (`updateSparseKvCacheAfterFmha`) is safe. The sort
   cost buys compatibility with chunked prefill and similar features.
 
-**`sparse_attn_predict(self, q, k, metadata, forward_args)`**
+**`sparse_attn_predict(self, q, k, v, metadata, forward_args) -> Optional[SparseAttnPrediction]`**
 
-- **Behavior**: return the sparse indices used by attention computation in
-  the context phase, generation phase, or both, as supported by the backend.
-- **Outputs**:
-  - `sparse_attn_indices`: backend-specific sparse token or block indices.
+- **Behavior**: return a `SparseAttnPrediction` describing the sparse attention
+  routing or kernel threshold parameters for the current call, or `None` for a
+  dense call.
+- **Fields**:
+  - `indices`: optional backend-specific sparse token or block indices.
     Token-sparse MQA/GQA uses shape
     `(nKvHeads, nQueryTokens, topK)` with physical KV-pool token indices
     and no offsets. Page-sparse attention uses request-local block indices;
-    the algorithm declares their block size through
-    `sparse_attn_indices_block_size`.
-  - `sparse_attn_offsets`: optional and backend-specific. RocketKV uses
+    the algorithm declares their block size through `indices_block_size` (or
+    `SparseParams.indices_block_size`).
+  - `offsets`: optional and backend-specific. RocketKV uses
     `(numGenerations + 1)` request boundaries for its flattened page
-    selections. Token-sparse MQA/GQA and DSA leave it unset. DeepSeek-V4
-    uses the field for secondary compressed-pool indices.
-- **Constraint**: token-sparse MQA/GQA and page-sparse MHA/MQA/GQA use
-  different index layouts. Match the selected kernel contract; do not
-  pass request-local block indices to the physical-token path.
-
-**`block_sparse_attn_predict(self, q, k, v, metadata, forward_args)`**
-
-- **Behavior**: return the `BlockSparseForwardInputs` consumed by the
-  general block-sparse FMHA, or `None` for a dense call.
-- **Outputs**: block geometry plus exactly one route representation
-  (BSR `block_indptr`/`block_indices` or a packed `exact_block_bits`
-  bitmask), optional K/V summaries for proxy routes, and optional
-  `kv_valid_bits` masking ragged KV tails.
-- **Summary contract**: both `k_summary` and `v_summary` are arithmetic means
-  over the tokens present in each KV block, excluding padding in a partial
-  final block. The kernel applies the represented token count to each proxy;
-  do not pass V sums or pre-weight the summaries.
-- **Default**: hands through `SparseBackendForwardArgs.block_sparse_inputs`,
-  so modules that predict before the core forward do not override it.
-  Override it to predict inside the backend from the flattened Q/K/V,
-  the batch layout in `metadata`, and per-call state in `forward_args`.
+    selections. DeepSeek-V4 uses the field for secondary compressed-pool
+    indices.
+  - `kv_lens`, `aux_kv_cache_pool_ptr`, `max_num_ctas_per_seq_kv`: optional
+    explicit runtime routing metadata (replaces side-effect mutations).
+  - `threshold_scale_factor_prefill` / `threshold_scale_factor_decode`:
+    optional dynamic kernel thresholds (e.g. SkipSoftmax).
+  - `block_sparse_inputs`: optional `BlockSparseForwardInputs` carrying block
+    geometry plus one route representation (BSR `block_indptr`/`block_indices`,
+    packed `exact_block_bits` bitmask, or dense `block_table`/`block_counts`),
+    optional K/V block summaries (`k_summary`, `v_summary` — arithmetic means
+    over valid tokens excluding padding; do not pass V sums or pre-weight),
+    and optional `kv_valid_bits` / `variable_block_sizes` for ragged tails.
+- **Default**: hands through `SparseBackendForwardArgs.block_sparse_inputs` /
+  `topk_indices` and calls `SparseParams.predict_sparse_attn(forward_args)`.
+- **Constraint**: token-sparse MQA/GQA, page-sparse MHA/MQA/GQA, and
+  block-sparse routes each have distinct layouts; match the selected kernel
+  contract.
 
 Prediction is on the critical path and can dominate latency in
 low-latency scenarios. Plan for custom kernels (Triton or CUDA) rather

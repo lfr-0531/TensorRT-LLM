@@ -95,19 +95,7 @@ class Fp4MlaFmha(PhasedFmha):
             raise NotImplementedError("FP4 MLA does not support beam search.")
         if forward_args.attention_sinks is not None:
             raise NotImplementedError("FP4 MLA does not support attention sinks.")
-        sparse_inputs = forward_args.sparse_runtime_params
-        if (
-            metadata.num_sparse_topk > 0
-            or sparse_inputs.block_sparse_inputs is not None
-            or (
-                sparse_inputs.sparse_kv_indices is not None
-                and sparse_inputs.sparse_kv_indices.numel() > 0
-            )
-            or (
-                sparse_inputs.sparse_attn_indices is not None
-                and sparse_inputs.sparse_attn_indices.numel() > 0
-            )
-        ):
+        if metadata.num_sparse_topk > 0 or forward_args.sparse_runtime_params.is_sparse():
             raise NotImplementedError("FP4 MLA does not support sparse attention.")
         state = metadata.fp4_mla_state
         if state is None or state.hp_pool is None:
@@ -301,18 +289,7 @@ class Fp4MlaFmha(PhasedFmha):
         if k.shape[0] != v.shape[0]:
             raise RuntimeError("FP4 MLA context partition K/V token counts do not match.")
 
-        sparse_runtime_params = forward_args.sparse_runtime_params
-        if (
-            (
-                sparse_runtime_params.sparse_kv_indices is not None
-                and sparse_runtime_params.sparse_kv_indices.numel() > 0
-            )
-            or (
-                sparse_runtime_params.sparse_attn_indices is not None
-                and sparse_runtime_params.sparse_attn_indices.numel() > 0
-            )
-            or metadata.num_sparse_topk > 0
-        ):
+        if metadata.num_sparse_topk > 0 or forward_args.sparse_runtime_params.is_sparse():
             raise NotImplementedError("FP4 MLA chunked prefill does not support sparse attention.")
 
         require_fp4_mla_fp8_context_support()

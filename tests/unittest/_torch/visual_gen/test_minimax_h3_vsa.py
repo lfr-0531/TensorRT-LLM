@@ -86,3 +86,59 @@ def test_h3_vsa_backends_masked_reference(sparsity, batch, segments):
     torch.testing.assert_close(output, reference[0], atol=0.02, rtol=0.02)
     cute_output = h3_vsa_attention(q, k, v, gate, metadata, None, backend="CUTEDSL")
     torch.testing.assert_close(cute_output, reference[0], atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("backend_name", ["TRTLLM", "CUTEDSL"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_h3_vsa_replays_inside_cuda_graph(backend_name: str):
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("MiniMax-H3 VSA graph test requires Blackwell")
+    torch.manual_seed(7)
+    metadata = build_h3_vsa_metadata((7, (4, 4, 12)), 0.5, "cuda")
+    seq_len = metadata.inverse.numel()
+    q, k, v = [
+        torch.randn(1, seq_len, 2, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)
+    ]
+    gate = torch.randn_like(q) * 0.1
+    trtllm_backend = (
+        TrtllmAttention(
+            num_heads=2,
+            num_kv_heads=2,
+            head_dim=128,
+            dtype=torch.bfloat16,
+            attention_metadata_state={},
+        )
+        if backend_name == "TRTLLM"
+        else None
+    )
+
+    def run():
+        if backend_name == "TRTLLM":
+
+            def attn(qt, kt, vt, sparse_backend_args):
+                seq = qt.shape[1]
+                return trtllm_backend.forward(
+                    qt.view(1, seq, 2, 128),
+                    kt.view(1, seq, 2, 128),
+                    vt.view(1, seq, 2, 128),
+                    batch_size=1,
+                    seq_len=seq,
+                    sparse_backend_args=sparse_backend_args,
+                ).flatten(2)
+
+            return h3_vsa_attention(q, k, v, gate, metadata, attn, backend="TRTLLM")
+        return h3_vsa_attention(q, k, v, gate, metadata, None, backend="CUTEDSL")
+
+    eager = run()
+    side_stream = torch.cuda.Stream()
+    side_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side_stream):
+        run()
+    torch.cuda.current_stream().wait_stream(side_stream)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(captured, eager, atol=1e-2, rtol=1e-2)

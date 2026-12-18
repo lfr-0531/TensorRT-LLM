@@ -25,6 +25,7 @@ from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..params import SparseAttnPrediction
 from .indexer import CSA2Indexer
 from .metadata import CSA2TrtllmMetadata
 from .params import CSA2BackendForwardArgs, CSA2Layout, CSA2Mode, CSA2Params, select_csa2_backend
@@ -450,7 +451,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
         if forward_args.output is None:
             forward_args.output = torch.empty_like(q)
-        self.sparse_attn_predict(q, None, metadata, forward_args, bank=True)
+        self.sparse_attn_predict(q, None, None, metadata, forward_args, bank=True)
         count = metadata.num_tokens
         state = getattr(forward_args.sparse_backend_args, "state", None)
         mxfp8 = None if state is None else state.output_mxfp8
@@ -538,7 +539,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         bytes the context FP8 quantizer writes. Returns BF16 [count, heads * 512],
         or None after writing the module's FP8 projection input (``output_fp8``).
         """
-        self.sparse_attn_predict(q, None, metadata, forward_args)
+        self.sparse_attn_predict(q, None, None, metadata, forward_args)
         count = metadata.num_tokens
         quant_q = forward_args.quant_q_buffer
         state = getattr(forward_args.sparse_backend_args, "state", None)
@@ -788,7 +789,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
             and _fused_gather_supported(logical.device.index)
         )
 
-    def sparse_attn_predict(self, q, k, metadata, forward_args, *, bank=False):
+    def sparse_attn_predict(
+        self, q, k, v, metadata, forward_args, *, bank=False
+    ) -> SparseAttnPrediction:
         """``bank``: stage for the ``gen_fmha`` generation core (``_forward_gen_fmha``)."""
         if self.compute_backend != "trtllm" or self.sparse_params.use_packed_sparse_attention:
             raise ValueError("CSA2 Flash and packed attention require their explicit module helper")
@@ -953,9 +956,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             metadata.stage_selected(inputs, main_logical=inputs.main_logical_indices, dedup=True)
         if not self.native_fp8 and forward_args.sparse_backend_args.query_ready is not None:
             forward_args.sparse_backend_args.query_ready.wait()
-        sparse = forward_args.sparse_runtime_params
-        sparse.sparse_attn_kv_lens = metadata.prepared_lens
-        sparse.aux_kv_cache_pool_ptr = (
+        aux_kv_cache_pool_ptr = (
             metadata.extra_pool.data_ptr()
             if inputs.topk_indices is not None and metadata.num_sparse_topk > 128
             else None
@@ -972,7 +973,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
             else metadata.swa_pool[:, 0]
         )
         forward_args.q_pe = q.view(metadata.num_tokens, self.num_heads, _HEAD_DIM)[..., 448:]
-        return metadata.prepared_indices, None
+        return SparseAttnPrediction(
+            indices=metadata.prepared_indices,
+            kv_lens=metadata.prepared_lens,
+            aux_kv_cache_pool_ptr=aux_kv_cache_pool_ptr,
+        )
 
     def _supports_packed(self, q, inputs, forward_args) -> bool:
         """Validate the explicit packed attention input/output contract."""

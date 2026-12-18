@@ -233,16 +233,6 @@ class CuteDslMlaFmha(PhasedFmha):
         if not attn.is_mla_enable:
             logger.debug("CuTe DSL MLA FMHA is unavailable: only MLA is supported.")
             return False
-        # Sparse attention (DSA / RocketKV / skip-softmax): the CuTe DSL kernel
-        # computes dense attention over the full paged KV and cannot honor
-        # predicted sparse indices; accepting such a layer would silently drop
-        # them and produce wrong results.
-        if getattr(attn, "sparse_params", None) is not None:
-            logger.debug(
-                "CuTe DSL MLA FMHA is unavailable: sparse attention "
-                f"({type(attn.sparse_params).__name__}) is not supported."
-            )
-            return False
         if attn.predicted_tokens_per_seq is None or attn.predicted_tokens_per_seq < 1:
             logger.debug(
                 "CuTe DSL MLA FMHA is unavailable: predicted_tokens_per_seq "
@@ -479,6 +469,8 @@ class CuteDslMlaFmha(PhasedFmha):
     ) -> tuple[bool, str]:
         if fwd.attention_input_type != AttentionInputType.generation_only:
             return False, "CuTe DSL MLA FMHA only supports generation-only attention."
+        if fwd.sparse_runtime_params.is_sparse() or meta.num_sparse_topk > 0:
+            return False, "CuTe DSL MLA FMHA does not support sparse attention."
         if meta.num_generations <= 0:
             return False, "CuTe DSL MLA FMHA only supports decode-only batches."
         seq_len_q = q.shape[0] // meta.num_generations

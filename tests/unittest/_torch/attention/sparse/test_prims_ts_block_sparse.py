@@ -315,7 +315,7 @@ def test_block_sparse_support_is_phase_specific_and_paged_proxy_is_rejected(
         q, None, None, metadata, args, phase=FmhaPhase.GENERATION
     )
     assert not _supported
-    assert reason == "paged block-sparse attention only supports BSR exact routes"
+    assert reason == "paged block-sparse attention only supports BSR or table exact routes"
 
 
 @pytest.mark.cpu_only

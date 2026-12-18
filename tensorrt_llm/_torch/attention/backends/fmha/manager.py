@@ -32,6 +32,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     CustomAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import EMPTY_SPARSE_RUNTIME_PARAMS
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 
@@ -135,7 +136,11 @@ class _FmhaCacheKey(NamedTuple):
     attention_mask_type: AttentionMaskType
     has_variable_window: bool
     use_spec_decoding: bool
-    has_block_sparse_inputs: bool
+    has_sparse_kv: bool
+    has_sparse_attn_indices: bool
+    block_sparse_format: str | None
+    block_sparse_use_proxy: bool
+    has_skip_softmax: bool
     # LoRA can change the effective output from packed NVFP4 to unpacked BF16
     # without changing the request shape. Keep those selection regimes apart.
     output_dtype: torch.dtype | None
@@ -438,7 +443,24 @@ class FmhaManager:
                 generation_seq_len_q, _FMHA_CACHE_SEQ_LEN_Q_GRID
             )
 
-        block_sparse_inputs = forward_args.sparse_runtime_params.block_sparse_inputs
+        sparse_runtime = forward_args.sparse_runtime_params
+        if sparse_runtime is EMPTY_SPARSE_RUNTIME_PARAMS:
+            has_sparse_kv = False
+            has_sparse_attn_indices = False
+            block_sparse_format = None
+            block_sparse_use_proxy = False
+            has_skip_softmax = False
+        else:
+            block_sparse_inputs = sparse_runtime.block_sparse_inputs
+            has_sparse_kv = sparse_runtime.has_sparse_kv()
+            has_sparse_attn_indices = sparse_runtime.has_sparse_attn_indices()
+            block_sparse_format = (
+                block_sparse_inputs.sparse_format if block_sparse_inputs is not None else None
+            )
+            block_sparse_use_proxy = (
+                block_sparse_inputs.use_proxy_routes if block_sparse_inputs is not None else False
+            )
+            has_skip_softmax = sparse_runtime.has_skip_softmax()
         return _FmhaCacheKey(
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
@@ -446,7 +468,11 @@ class FmhaManager:
             attention_mask_type=attention_mask_type,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
-            has_block_sparse_inputs=block_sparse_inputs is not None,
+            has_sparse_kv=has_sparse_kv,
+            has_sparse_attn_indices=has_sparse_attn_indices,
+            block_sparse_format=block_sparse_format,
+            block_sparse_use_proxy=block_sparse_use_proxy,
+            has_skip_softmax=has_skip_softmax,
             output_dtype=output_dtype,
             output_sf_dtype=output_sf_dtype,
             deferred_prologue=(

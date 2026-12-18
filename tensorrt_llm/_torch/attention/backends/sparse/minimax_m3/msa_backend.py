@@ -37,7 +37,6 @@ from typing import NamedTuple, Optional, Tuple
 import numpy as np
 import torch
 
-from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed, copy_h2d_pool_shared
@@ -1756,28 +1755,6 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
             gen_token_first=gen_first,
             ctx_rows=ctx_rows,
         )
-
-    def sparse_attn_predict(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        metadata,
-        forward_args: "AttentionForwardArgs",
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        # The model layer runs run_indexer and passes the selected blocks
-        # through the sparse backend payload.
-        sparse_backend_args = forward_args.sparse_backend_args
-        topk_indices = sparse_backend_args.topk_indices if sparse_backend_args is not None else None
-        return topk_indices, None
-
-    def sparse_kv_predict(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        metadata,
-        forward_args: "AttentionForwardArgs",
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        return None, None
 
 
 __all__ = [

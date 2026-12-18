@@ -899,6 +899,8 @@ class BeamSharedPrefixFmha(PhasedFmha):
             return False
         if forward_args.out_scale is not None or forward_args.output_sf is not None:
             return False
+        if forward_args.sparse_runtime_params.is_sparse():
+            return False
         if q.dtype not in (torch.bfloat16, torch.float16):
             return False
         if _fa4_requested() and q.dtype != torch.bfloat16:

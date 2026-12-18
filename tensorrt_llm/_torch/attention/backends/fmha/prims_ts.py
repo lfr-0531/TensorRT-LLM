@@ -309,13 +309,8 @@ class PrimsTSFmha(PhasedFmha):
         if fwd.output_sf is not None or fwd.out_scale is not None:
             return False, "quantized attention output is not supported."
 
-        if attn.sparse_params is not None:
+        if sparse_runtime_params.is_sparse():
             return False, "sparse attention is not supported."
-        if (
-            sparse_runtime_params.sparse_kv_indices is not None
-            or sparse_runtime_params.sparse_attn_indices is not None
-        ):
-            return False, "sparse attention metadata is not supported."
         if meta.num_sparse_topk > 0:
             return False, "sparse attention metadata is not supported."
         feature_reason = get_attention_feature_unsupported_reason(meta, fwd)

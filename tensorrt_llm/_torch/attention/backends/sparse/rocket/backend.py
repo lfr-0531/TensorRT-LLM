@@ -19,6 +19,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 if TYPE_CHECKING:
     pass
 
+from ..params import SparseAttnPrediction, SparseKVPrediction
 from .kernels import (
     triton_bmm,
     triton_flatten_to_batch,
@@ -78,9 +79,10 @@ class RocketTrtllmAttention(TrtllmAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Optional[SparseKVPrediction]:
         """
         Predict sparse KV indices using optimized SnapKV algorithm.
 
@@ -90,7 +92,7 @@ class RocketTrtllmAttention(TrtllmAttention):
 
         num_ctx_tokens = metadata.num_ctx_tokens
         if num_ctx_tokens == 0:
-            return None, None
+            return None
 
         if k is None:
             qkv_input = q[:num_ctx_tokens]
@@ -211,9 +213,9 @@ class RocketTrtllmAttention(TrtllmAttention):
 
         # Reduce overhead of post processing
         if metadata.valid_batch_size == 0:
-            return None, None
+            return None
 
-        return sparse_kv_indices, sparse_kv_offsets
+        return SparseKVPrediction(indices=sparse_kv_indices, offsets=sparse_kv_offsets)
 
     @torch.compile(dynamic=True)
     def preprocess_for_gen(
@@ -244,11 +246,12 @@ class RocketTrtllmAttention(TrtllmAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Optional[SparseAttnPrediction]:
         if metadata.num_generations == 0:
-            return None, None
+            return None
 
         q, k = self.preprocess_for_gen(q, k, metadata)
 
@@ -304,7 +307,10 @@ class RocketTrtllmAttention(TrtllmAttention):
             metadata.topk,
         )
 
-        return selected_indices, sparse_attn_offsets
+        return SparseAttnPrediction(
+            indices=selected_indices,
+            offsets=sparse_attn_offsets,
+        )
 
 
 class RocketVanillaAttention(VanillaAttention):

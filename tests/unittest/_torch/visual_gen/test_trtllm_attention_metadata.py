@@ -307,8 +307,8 @@ def test_forward_reaches_core_fmha_with_module_predicted_routes(
     attention.print_skip_softmax_stat = False
     attention.kv_scale_orig_quant = None
     attention.kv_scale_quant_orig = None
-    attention.sparse_kv_predict = Mock(return_value=(None, None))
-    attention.sparse_attn_predict = Mock(return_value=(None, None))
+    attention.sparse_kv_predict = Mock(wraps=attention.sparse_kv_predict)
+    attention.sparse_attn_predict = Mock(wraps=attention.sparse_attn_predict)
     select_fmha = Mock(side_effect=_StopAtFmhaDispatch)
     attention._fmha_manager = SimpleNamespace(
         fmha_libs=[object()],
