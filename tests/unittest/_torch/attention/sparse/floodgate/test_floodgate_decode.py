@@ -428,13 +428,19 @@ def test_floodgate_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         (128, 64, 32, 1, 8192, True, False, 6),
         (192, 128, 64, 1, 8192, True, True, 8),
+        (192, 128, 64, 1, 163840, True, False, 8),
         (256, 96, 32, 1, 8192, True, True, 9),
+        (256, 96, 32, 1, 163840, True, True, 9),
         (256, 128, 64, 1, 8192, False, True, 6),
         (128, 128, 64, 1, 32768, True, False, 6),
         (256, 64, 32, 4, 8192, True, True, 6),
+        (256, 64, 32, 4, 163840, True, True, 6),
         (256, 128, 64, 4, 8192, True, True, 5),
+        (256, 128, 64, 4, 163840, True, True, 5),
         (512, 128, 64, 4, 8192, False, True, 6),
+        (512, 128, 64, 4, 163840, True, True, 6),
         (128, 128, 64, 4, 32768, True, False, 5),
+        (128, 128, 64, 4, 163840, True, False, 5),
         (128, 128, 64, 4, 32768, False, False, 5),
     ],
 )
@@ -504,9 +510,9 @@ def test_floodgate_scan_schedule(
     cfg = next(iter(runner.kernel_cache))
     assert (cfg.list_gates, cfg.scan_ring_stages) == (list_gates, stages)
     assert cfg.local_scores == (rpr == 1 or heads == 128)
-    assert cfg.batch_q4 == (rpr == 4 and idx_heads == 64 and (inline or length == 8192))
+    assert cfg.batch_q4 == (rpr == 4 and idx_heads == 64 and (inline or rows >= 256))
     if rpr == 4 and idx_heads == 64:
-        assert cfg.stagger_q4 == (not inline or length == 8192)
+        assert cfg.stagger_q4 == (not inline or rows >= 256)
     run(first=True)
     producer = next(reversed(runner.kernel_cache))
     assert producer.prepare_step and not producer.stagger_q4

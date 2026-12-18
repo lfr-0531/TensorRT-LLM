@@ -4215,8 +4215,8 @@ class FloodgateScanRunner:
             and inline_rescale
             and rows_per_request == 1
             and idx_heads in (32, 64)
-            and topk < longest <= LIST_GATES_MAX_LEN
-            and slice_tiles <= 128
+            and longest > topk
+            and (longest <= LIST_GATES_MAX_LEN and slice_tiles <= 128 or t > 2 * clusters)
         )
         if list_gates is None:
             default = cls.default_list_gates(longest, t, rows_per_request, idx_heads)
@@ -4276,23 +4276,20 @@ class FloodgateScanRunner:
             and not list_gates
             and streaming
             and longest > LIST_GATES_MAX_LEN
-            and slice_tiles <= 64
+            and t <= 128
         )
         aggregate_scored = bool(_option("TRTLLM_FLOODGATE_AGGREGATE_SCORED", 1, (0, 1)))
         batch_q4 = (
             logical_q4
-            and (
-                (list_gates and t >= 256 and longest <= LIST_GATES_MAX_LEN)
-                or (long_q4 and inline_rescale)
-            )
+            and ((list_gates and t >= 256) or (long_q4 and inline_rescale))
             and sample_stride == 8
             and sample_block == 16
             and aggregate_scored
             and not smem_sample_hist
         )
         # A five-stage K ring gives three scoring groups eight scale slots.
-        # Keep the deeper ring on long slices that also select gates locally.
-        short_inline_q4 = cached_q4 and batch_q4 and inline_rescale and slice_tiles <= 32
+        # Keep the deeper ring on 512-row batches that stream more steps per CTA.
+        short_inline_q4 = cached_q4 and batch_q4 and inline_rescale and t == 256
         if (
             (short_inline_q4 or long_q4)
             and scan_stages == 6
@@ -4308,7 +4305,7 @@ class FloodgateScanRunner:
             # Deepen the K pipeline only when the local score slice still fits.
             extra = 0
             if streaming_q1 and t > 2 * clusters and scan_stages == 6:
-                if slice_tiles > LIST_WINDOW_FROM_TILES:
+                if t >= 256:
                     extra = 3
                 elif not prepare_step:
                     extra = 2
@@ -4322,7 +4319,7 @@ class FloodgateScanRunner:
             and scan_qn == 4
             and idx_heads == 32
             and t >= 256
-            and topk < longest <= LIST_GATES_MAX_LEN
+            and longest > topk
             and list_gates
         )
         gate_owner = _choice("TRTLLM_FLOODGATE_W3_GATE_OWNER", "locality", ("locality", "cyclic"))
