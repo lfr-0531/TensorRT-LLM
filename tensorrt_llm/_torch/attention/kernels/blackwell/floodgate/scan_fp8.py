@@ -4288,8 +4288,14 @@ class FloodgateScanRunner:
             and not smem_sample_hist
         )
         # A five-stage K ring gives three scoring groups eight scale slots.
-        # Keep the deeper ring on 512-row batches that stream more steps per CTA.
-        short_inline_q4 = cached_q4 and batch_q4 and inline_rescale and t == 256
+        # Keep the deeper ring on 256/512-row batches that stream more steps per CTA.
+        short_inline_q4 = (
+            cached_q4
+            and batch_q4
+            and inline_rescale
+            and t == 256
+            and longest <= LIST_GATES_MAX_LEN
+        )
         if (
             (short_inline_q4 or long_q4)
             and scan_stages == 6
@@ -4319,7 +4325,7 @@ class FloodgateScanRunner:
             and scan_qn == 4
             and idx_heads == 32
             and t >= 256
-            and longest > topk
+            and topk < longest <= LIST_GATES_MAX_LEN
             and list_gates
         )
         gate_owner = _choice("TRTLLM_FLOODGATE_W3_GATE_OWNER", "locality", ("locality", "cyclic"))

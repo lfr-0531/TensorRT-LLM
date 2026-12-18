@@ -395,21 +395,29 @@ def run_attend_only(
 _PreparedIndexer = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
+def _prefer_external_q4(md, rows: int, n: int, heads: int) -> bool:
+    """Large 4-row MTP3 scans outpace inline multi-row Q4 rescaling with a filtered Triton pass."""
+    return (
+        rows >= OVERLAP_Q4_MIN_ROWS
+        and n == 4
+        and heads in (32, 64)
+        and _wide_scan(md, 4, heads)
+    )
+
+
 def _overlap_rescale(mla, md, rows: int, indexer_intermediates) -> bool:
-    """Overlap rescaling with Q absorption for large, contiguous 4 x 64 scans.
+    """Overlap rescaling with Q absorption for large, contiguous 4-row scans.
 
     Other shapes use the inline producer. The explicit 0 and 1 overrides keep
     the serial and inline schedules independent of CUDA graph capture.
     """
     indexer = mla.mqa.indexer
     if (
-        rows < OVERLAP_Q4_MIN_ROWS
+        indexer is None
         or rows != 4 * md.num_generations
-        or indexer is None
-        or indexer.n_heads != 64
+        or not _prefer_external_q4(md, rows, 4, indexer.n_heads)
         or os.environ.get(INLINE_RESCALE_ENV, "auto") != "auto"
         or getattr(mla, "aux_stream", None) is None
-        or not _wide_scan(md, 4, indexer.n_heads)
         or not indexer_intermediates[0].is_contiguous()
         or not indexer_intermediates[3].is_contiguous()
     ):
@@ -427,6 +435,7 @@ def _rescale_indexer(
     *,
     topk: int,
     overlap: bool,
+    filter_short: bool = False,
 ) -> _PreparedIndexer:
     from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import (
         rescale_fp8_tokens,
@@ -435,7 +444,7 @@ def _rescale_indexer(
     start = md.num_ctx_tokens
     end = start + lists.shape[0]
     lengths = None
-    if overlap:
+    if overlap or filter_short:
         lengths = md.kv_lens_cuda[md.num_contexts : md.num_contexts + md.num_generations]
     q_fp8, _, _, weights, _ = indexer_intermediates
     idx_q, idx_w = rescale_fp8_tokens(
@@ -495,7 +504,9 @@ def run(
     indexer = mqa.indexer
     stride, z = _policy(manager)
     topk = indexer.index_topk
-    inline_rescale = prepared is None and os.environ.get(INLINE_RESCALE_ENV, "auto") != "0"
+    inline_mode = os.environ.get(INLINE_RESCALE_ENV, "auto")
+    prefer_ext = inline_mode == "auto" and _prefer_external_q4(md, rows, n, indexer.n_heads)
+    inline_rescale = prepared is None and inline_mode != "0" and not prefer_ext
     if prepared is None:
         lists, states, clear_states = _scratch_ring(
             mla, rows, q.device, _list_cap(manager, topk), inline_rescale=inline_rescale
@@ -506,7 +517,13 @@ def run(
             idx_q, idx_w = q_fp8[start : start + rows], weights[start : start + rows]
         else:
             idx_q, idx_w, _, _ = _rescale_indexer(
-                md, indexer_intermediates, lists, states, topk=topk, overlap=False
+                md,
+                indexer_intermediates,
+                lists,
+                states,
+                topk=topk,
+                overlap=False,
+                filter_short=prefer_ext,
             )
     else:
         idx_q, idx_w, lists, states = prepared

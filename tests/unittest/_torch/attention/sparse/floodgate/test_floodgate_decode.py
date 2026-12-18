@@ -436,7 +436,7 @@ def test_floodgate_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
         (256, 64, 32, 4, 8192, True, True, 6),
         (256, 64, 32, 4, 163840, True, True, 6),
         (256, 128, 64, 4, 8192, True, True, 5),
-        (256, 128, 64, 4, 163840, True, True, 5),
+        (256, 128, 64, 4, 163840, True, True, 6),
         (512, 128, 64, 4, 8192, False, True, 6),
         (512, 128, 64, 4, 163840, True, True, 6),
         (128, 128, 64, 4, 32768, True, False, 5),
@@ -509,7 +509,7 @@ def test_floodgate_scan_schedule(
     run()
     cfg = next(iter(runner.kernel_cache))
     assert (cfg.list_gates, cfg.scan_ring_stages) == (list_gates, stages)
-    assert cfg.local_scores == (rpr == 1 or heads == 128)
+    assert cfg.local_scores == (rpr == 1 or heads == 128 or length > 16384)
     assert cfg.batch_q4 == (rpr == 4 and idx_heads == 64 and (inline or rows >= 256))
     if rpr == 4 and idx_heads == 64:
         assert cfg.stagger_q4 == (not inline or rows >= 256)
@@ -1261,7 +1261,7 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     fg.run(single, md, intermediates, iq.new_empty(rows, heads, 576))
     assert scan.call_args.kwargs["clear_states"] is None
     assert scan.call_args.kwargs["scan_plan_cache"] is None
-    assert rescale.call_count == {"inline": 0, "overlap": 2, "serial": 3}[mode]
+    assert rescale.call_count == {"inline": 0, "overlap": 3, "serial": 3}[mode]
     if overlap:
         for value in ("1", "0"):
             monkeypatch.setenv(fg.INLINE_RESCALE_ENV, value)
