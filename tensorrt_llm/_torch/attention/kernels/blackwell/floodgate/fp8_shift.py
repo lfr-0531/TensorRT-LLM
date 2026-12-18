@@ -17,6 +17,12 @@ FP16_SAFE_DOT = 59000.0
 
 
 @triton.jit
+def _clear_state(clear_ptr, tok, CLEAR: tl.constexpr, CLEAR_P2: tl.constexpr):
+    words = tl.arange(0, CLEAR_P2)
+    tl.store(clear_ptr + tok * CLEAR + words, tl.zeros([CLEAR_P2], tl.int32), mask=words < CLEAR)
+
+
+@triton.jit
 def _rescale_tokens_kernel(
     q_ptr,
     w_ptr,
@@ -25,6 +31,9 @@ def _rescale_tokens_kernel(
     clear_ptr,
     unit_ptr,
     q_max,
+    request_lens,
+    ROWS_PER_REQUEST: tl.constexpr,
+    TOPK: tl.constexpr,
     H: tl.constexpr,
     D: tl.constexpr,
     L2: tl.constexpr,
@@ -38,6 +47,12 @@ def _rescale_tokens_kernel(
         # The next kernel may launch now; this one ends only after the kernel before it.
         gdc_launch_dependents()
     tok = tl.program_id(0).to(tl.int64)
+    if ROWS_PER_REQUEST:
+        # One program per query. Direct lists still need a clean state header.
+        if tl.load(request_lens + tok // ROWS_PER_REQUEST) <= TOPK:
+            if CLEAR > 0:
+                _clear_state(clear_ptr, tok, CLEAR, CLEAR_P2)
+            return
     heads = tl.arange(0, H)
     offs = (tok * H + heads)[:, None] * D + tl.arange(0, D)[None, :]
     if PREFETCH_WEIGHTS:
@@ -65,10 +80,7 @@ def _rescale_tokens_kernel(
         # launch's attention reads its row states): clear it only once that kernel has ended.
         gdc_wait()
     if CLEAR > 0:
-        words = tl.arange(0, CLEAR_P2)
-        tl.store(
-            clear_ptr + tok * CLEAR + words, tl.zeros([CLEAR_P2], tl.int32), mask=words < CLEAR
-        )
+        _clear_state(clear_ptr, tok, CLEAR, CLEAR_P2)
 
 
 def rescale_fp8_tokens(
@@ -79,6 +91,8 @@ def rescale_fp8_tokens(
     clear: Optional[torch.Tensor] = None,
     pdl: bool = False,
     unit: Optional[torch.Tensor] = None,
+    request_lens: torch.Tensor | None = None,
+    topk: int = 2048,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Rescale e4m3 indexer queries ``[..., H, D]`` and their head weights ``[..., H]`` by powers
     of two for fp16 accumulation.
@@ -105,6 +119,10 @@ def rescale_fp8_tokens(
     must be complete before that kernel's own dependency point: the queries and weights come
     from earlier kernels) and lets the next kernel launch at once; it still ends only after
     the kernel before it, so a dependent that waits for it also waits for that kernel.
+
+    For a full-request scan, ``request_lens`` is the INT32 vector of final causal lengths.
+    Queries in requests of at most topk keys leave both rescale outputs uninitialized.
+    The state clear still covers all rows.
     """
     assert q.dtype == torch.float8_e4m3fn and q.is_contiguous()
     h, d = q.shape[-2], q.shape[-1]
@@ -115,6 +133,13 @@ def rescale_fp8_tokens(
     q_max = FP16_SAFE_DOT / (d**0.5 * 448.0) if bound == "l2" else FP16_SAFE_Q_MAX
     q_out = torch.empty_like(q)
     w_out = torch.empty(weights.shape, dtype=w_dtype, device=weights.device)
+    rows_per_request = 0
+    if request_lens is not None:
+        assert not pdl and unit is None
+        assert request_lens.dtype == torch.int32 and request_lens.device == q.device
+        assert request_lens.ndim == 1 and request_lens.numel() > 0 and request_lens.is_contiguous()
+        assert n_tokens % request_lens.numel() == 0
+        rows_per_request = n_tokens // request_lens.numel()
     words = 0
     if clear is not None:
         assert clear.dtype == torch.int32 and clear.is_contiguous()
@@ -141,6 +166,9 @@ def rescale_fp8_tokens(
         clear if clear is not None else q_out,
         unit if unit is not None else q_out,
         q_max,
+        request_lens,
+        ROWS_PER_REQUEST=rows_per_request,
+        TOPK=topk,
         H=h,
         D=d,
         L2=bound == "l2",

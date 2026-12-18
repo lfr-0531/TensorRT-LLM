@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Floodgate sampled FP8 indexer scan on Blackwell.
 
-Each two-CTA cluster scans a contiguous slice of the batch, one 128-key
+Rows that fit entirely in top-k map directly to MLA pages. For longer
+rows, each two-CTA cluster scans a contiguous slice of the batch, one 128-key
 tile per CTA per step. Warp 9 stages keys and scales. The scoring warps
 rescale raw Q and W, or warp 9 stages pre-scaled operands via TMA.
 Warp 8 of the leader issues the pair's UMMAs. Groups of four warps score
@@ -366,6 +367,9 @@ class _ScanConfig:
     sample_block: int
     sample_z: float
     topk: int
+    direct_limit: int
+    single_scan: bool
+    wide_tail: bool
     scan_ring_stages: int
     scan_acc_stages: int
     chunk_steps: int
@@ -437,6 +441,9 @@ class _V2Scan:
     threads_per_cta = 512
     gate_barrier_id = 8
     rope_barrier_id = 9
+    first_q_barrier_id = 10
+    tail_q_barrier_id = 11
+    second_q_barrier_id = 12
     scan_tile = 128
     index_dim = 128
     latent_dim = _LATENT
@@ -532,7 +539,10 @@ class _V2Scan:
     @cute.jit
     def _n_steps(self, length: Int32) -> Int32:
         """Pair steps (two 128-key index tiles each) of a row of ``length`` keys."""
-        return ((length + self.scan_tile - 1) // self.scan_tile + 1) // 2
+        steps = (length + 2 * self.scan_tile - 1) // (2 * self.scan_tile)
+        if length <= self.cfg.direct_limit:
+            steps = Int32(0)
+        return steps
 
     @cute.jit
     def _n_samples(self, length: Int32) -> Int32:
@@ -806,7 +816,7 @@ class _V2Scan:
             pos = scan.p0
             while pos < scan.p1:
                 length = self._scan_len_value(scan.lens0, scan.mCtxLens, scan.row0, r)
-                if off == 0 and t < 256:
+                if off == 0 and length > self.cfg.direct_limit and t < 256:
                     st_global_i32(self._low_hist_addr(scan, r) + t * 4, Int32(0))
                 pos = pos + self._n_steps(length) - off
                 off = Int32(0)
@@ -832,7 +842,7 @@ class _V2Scan:
     def _row_len(self, lens: cute.Tensor, row: Int32) -> Int32:
         if cutlass.const_expr(self.cfg.prepare_step):
             n = self.cfg.rows_per_request
-            return lens[row // n] - (n - 1) + row % n
+            return cutlass.max(lens[row // n] - (n - 1) + row % n, 0)
         return lens[row]
 
     @cute.jit
@@ -869,9 +879,10 @@ class _V2Scan:
             for j in cutlass.range_constexpr(0, PLAN_BLOCKS, 32):
                 i = j + lane
                 page = (2 * (scan.off0 + i // ppt) + scan.cta) * ppt + i % ppt
-                plan[cluster, PLAN_BLOCK_IDS + scan.cta * PLAN_BLOCKS + i] = scan.mIdxBT[
-                    self._scan_request(r), cutlass.min(page, last)
-                ]
+                block = Int32(0)
+                if scan.row0 < scan.srows:
+                    block = scan.mIdxBT[self._scan_request(r), cutlass.min(page, last)]
+                plan[cluster, PLAN_BLOCK_IDS + scan.cta * PLAN_BLOCKS + i] = block
 
     @cute.jit
     def _scan_len(self, mCtxLens: cute.Tensor, srow) -> Int32:
@@ -890,6 +901,32 @@ class _V2Scan:
     @cute.jit
     def _list_addr(self, lists_base: Int64, row) -> Int64:
         return lists_base + Int64(row) * (self.cfg.k_cap * 4)
+
+    @cute.jit
+    def _emit_direct_rows(
+        self, scan: SimpleNamespace, bidx: Int32, t: Int32, threads: cutlass.Constexpr
+    ) -> None:
+        """Distribute complete lists over CTAs independently of the scoring slices."""
+        stride = 2 if self.cfg.pair_rows else 1
+        page = self.cfg.page_size
+        for row in cutlass.range(bidx * stride, scan.batch, 2 * scan.clusters * stride, unroll=1):
+            extent = self._scan_len(scan.mCtxLens, row // self.cfg.scan_qn)
+            if extent <= self.cfg.direct_limit:
+                # The later query owns the longer causal prefix in a pair.
+                length = cutlass.max(self._row_len(scan.mCtxLens, row + stride - 1), 0)
+                if t == 0:
+                    st_global_i32(self._state_addr(scan.states_base, row), length)
+                dst = self._list_addr(scan.lists_base, row)
+                for slot in cutlass.range(t, cutlass.min(length, self.list_cap), threads, unroll=1):
+                    # Match the descending eight-key groups, including a partial last group.
+                    key = cutlass.min(slot | 7, length - 1) - (slot & 7)
+                    block = scan.mMlaBT[self._request(row), key // page]
+                    block = block * scan.mla_block_scale + scan.mla_block_offset
+                    entry = block * page + key % page
+                    if cutlass.const_expr(self.cfg.pair_rows):
+                        flags = Int32(2) | Int32(key < length - 1)
+                        entry = entry | flags << self.PAIR_BIT_0
+                    st_global_i32(dst + Int64(slot) * 4, entry)
 
     @cute.jit
     def scan_load(self, scan: SimpleNamespace):
@@ -980,9 +1017,9 @@ class _V2Scan:
             have_next = cur_pos < p1
             publish = count > 0
             item_count = count
-            if cutlass.const_expr(self.cfg.inline_rescale):
-                # The operand producer publishes one item per distinct row. The loader
-                # still fetches page IDs in bounded chunks within that item.
+            if cutlass.const_expr(self.cfg.inline_rescale or self.cfg.logical_q4):
+                # One Q/W transfer per distinct row. Index page IDs are still
+                # fetched in bounded chunks within the same item.
                 publish = publish and (begin == 0 or (row == row0 and begin == scan.off0))
                 item_count = cutlass.min(self._n_steps(length) - begin, p1 - (cur_pos - count))
             if publish:
@@ -1024,7 +1061,8 @@ class _V2Scan:
                 (n_row, n_begin, n_count, n_length, cur_row, cur_off, cur_pos) = self._scan_next(
                     scan.mCtxLens, lens_reg, row0, cur_row, cur_off, cur_pos, p1
                 )
-                (n_blk, n_blk2) = self._item_blocks(scan, n_row, n_begin, n_length)
+                if n_count > 0:
+                    (n_blk, n_blk2) = self._item_blocks(scan, n_row, n_begin, n_length)
             for j in cutlass.range(count, unroll=1):
                 ring, sc_ring = self._issue_scan_step(
                     scan, ring, sc_ring, j, blk_reg, blk_reg2, tIKg, tIKs, tISg, tISs
@@ -1221,9 +1259,17 @@ class _V2Scan:
                         full = Int32(1)
                 if cur_pos >= p1:
                     full = Int32(1)
-            islot = self._load_side_item(
-                scan, islot, kind, first_row, first_off, cur_pos - first_pos, first_pos - scan.p0
-            )
+            # A run of direct rows can fill the row table without contributing a tile.
+            if cur_pos > first_pos:
+                islot = self._load_side_item(
+                    scan,
+                    islot,
+                    kind,
+                    first_row,
+                    first_off,
+                    cur_pos - first_pos,
+                    first_pos - scan.p0,
+                )
         return islot
 
     def _list_item_rows(self) -> int:
@@ -1447,12 +1493,17 @@ class _V2Scan:
 
     @cute.jit
     def _rescale_row(
-        self, scan: SimpleNamespace, row: Int32, slot: Int32, phase: Int32, first: cutlass.Constexpr
+        self,
+        scan: SimpleNamespace,
+        row: Int32,
+        slot: Int32,
+        phase: Int32,
+        nthr: cutlass.Constexpr,
+        bar: cutlass.Constexpr,
     ) -> None:
         """Publish both SW128 halves to the leader while the loader fetches K."""
-        nthr = min(256, self.scan_n * 4) if first else 64
-        bar = 10 if first else 11
-        t = cute.arch.thread_idx()[0] - (0 if first else 320)
+        base_warp = 0 if bar == self.first_q_barrier_id else self.descriptor_warp_id
+        t = cute.arch.thread_idx()[0] - base_warp * self.threads_per_warp
         if t == 0:
             cute.arch.mbarrier_arrive_and_expect_tx(scan.scales_ready + slot, self.scan_n * 2)
         heads = self.cfg.index_heads
@@ -1507,17 +1558,33 @@ class _V2Scan:
         pos = scan.p0
         if pos < scan.p1:
             pos += self._n_steps(cute.arch.shuffle_sync(scan.lens0, 0)) - scan.off0
+        if cutlass.const_expr(self.cfg.wide_tail):
+            # Warps 12 and 13 have two steps before their first score. They can
+            # help prepare slot 1, which has no prior consumer on this first use.
+            if pos < scan.p1:
+                row += 1
+                length = self._scan_len_value(scan.lens0, scan.mCtxLens, scan.row0, row)
+                while length <= self.cfg.direct_limit:
+                    row += 1
+                    length = self._scan_len_value(scan.lens0, scan.mCtxLens, scan.row0, row)
+                self._rescale_row(scan, row, Int32(1), Int32(0), 128, self.second_q_barrier_id)
+                item.advance()
+                pos += self._n_steps(length)
+            # The extra warps must rejoin the third scoring group before any
+            # waits for a slot to be released by the score consumers.
+            if cute.arch.warp_idx() >= 12:
+                pos = scan.p1
         while pos < scan.p1:
             row += 1
             length = self._scan_len_value(scan.lens0, scan.mCtxLens, scan.row0, row)
-            if length > 0:
+            if length > self.cfg.direct_limit:
                 # The first row uses different warps. Finish reading its head scales
                 # before sending slot 2, which lets the peer wrap back to slot 0.
                 if item.index == self.scan_item_slots - 1:
                     cute.arch.mbarrier_wait(scan.weights_ready, item.phase ^ 1)
                 cute.arch.mbarrier_wait(scan.w_empty + item.index, item.phase)
                 cute.arch.mbarrier_wait(scan.q_empty + item.index, item.phase)
-                self._rescale_row(scan, row, item.index, item.phase ^ 1, False)
+                self._rescale_row(scan, row, item.index, item.phase ^ 1, 64, self.tail_q_barrier_id)
                 item.advance()
                 pos += self._n_steps(length)
 
@@ -3655,7 +3722,10 @@ class _V2Scan:
             stash_base=Int32(storage.keys.data_ptr().toint()),
         )
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mnk)
-        if warp_idx == self.tmem_warp_id:
+        # row0 is past the last scan row only when the entire grid has zero steps.
+        # An empty slice in a nonempty grid can still own another cluster's gate.
+        scoring = row0 < scan.srows
+        if scoring and warp_idx == self.tmem_warp_id:
             cute.arch.alloc_tmem(
                 cute.arch.get_max_tmem_alloc_cols("sm_100"),
                 storage.tmem_holding_buf,
@@ -3667,7 +3737,7 @@ class _V2Scan:
                 group = Int32(g)
         # Only the allocator, MMA and scoring warps use TMEM. The loader can
         # start filling the initialized rings while the allocation completes.
-        if (
+        if scoring and (
             group < self.cfg.scan_groups
             or warp_idx == self.scan_mma_warp_id
             or warp_idx == self.tmem_warp_id
@@ -3716,28 +3786,50 @@ class _V2Scan:
                     first, scan.batch * (STATE_WORDS // 4), 2 * clusters * threads, unroll=1
                 ):
                     _clear_state_vector((mClearStates.iterator + vec * 4).toint())
-        if cutlass.const_expr(self.cfg.inline_rescale):
-            if warp_idx < min(8, self.scan_n // 8) and scan.p0 < scan.p1:
-                self._rescale_row(scan, scan.row0, Int32(0), Int32(0), True)
-            if warp_idx == self.descriptor_warp_id or warp_idx == self.tmem_warp_id:
-                self._rescale_tail(scan)
-        if warp_idx == self.scan_load_warp_id:
-            self.scan_load(scan)
-        if warp_idx == self.scan_mma_warp_id:
-            self.scan_mma(scan, tmem.retrieve_ptr(Float16))
-        if group < self.cfg.scan_groups:
-            view = SimpleNamespace(
-                **vars(scan), tmem16=tmem.retrieve_ptr(Float16), local_tidx=tidx % 128
-            )
-            self.scan_score(view, group)
-            cute.arch.cluster_arrive_relaxed()
+        if not scoring:
+            if cutlass.const_expr(self.cfg.pdl):
+                if warp_idx == self.scan_load_warp_id:
+                    cute.arch.griddepcontrol_wait()
+                    cute.arch.griddepcontrol_launch_dependents()
+            self._emit_direct_rows(scan, bidx, tidx, self.threads_per_cta)
         else:
-            cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
-        if warp_idx == self.tmem_warp_id:
-            ptr = tmem.retrieve_ptr(Float32)
-            tmem.relinquish_alloc_permit()
-            tmem.free(ptr)
+            if cutlass.const_expr(self.cfg.inline_rescale):
+                if warp_idx < min(8, self.scan_n // 8) and scan.p0 < scan.p1:
+                    self._rescale_row(
+                        scan,
+                        scan.row0,
+                        Int32(0),
+                        Int32(0),
+                        min(256, self.scan_n * 4),
+                        self.first_q_barrier_id,
+                    )
+            if cutlass.const_expr(not self.cfg.single_scan):
+                if cutlass.const_expr(self.cfg.inline_rescale):
+                    tail_warps = 4 if self.cfg.wide_tail else 2
+                    if (
+                        warp_idx >= self.descriptor_warp_id
+                        and warp_idx < self.descriptor_warp_id + tail_warps
+                    ):
+                        self._rescale_tail(scan)
+                if warp_idx == self.descriptor_warp_id or warp_idx == self.tmem_warp_id:
+                    self._emit_direct_rows(scan, bidx, tidx % 64, 64)
+            if warp_idx == self.scan_load_warp_id:
+                self.scan_load(scan)
+            if warp_idx == self.scan_mma_warp_id:
+                self.scan_mma(scan, tmem.retrieve_ptr(Float16))
+            if group < self.cfg.scan_groups:
+                view = SimpleNamespace(
+                    **vars(scan), tmem16=tmem.retrieve_ptr(Float16), local_tidx=tidx % 128
+                )
+                self.scan_score(view, group)
+                cute.arch.cluster_arrive_relaxed()
+            else:
+                cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            if warp_idx == self.tmem_warp_id:
+                ptr = tmem.retrieve_ptr(Float32)
+                tmem.relinquish_alloc_permit()
+                tmem.free(ptr)
 
 
 def default_list_gates(longest: int, rows: int, rows_per_request: int, index_heads: int) -> bool:
@@ -3799,10 +3891,12 @@ class FloodgateScanRunner:
         rows_per_request: int,
         page: int,
         prepare_step: bool = False,
+        direct_limit: int = 2048,
     ) -> torch.Tensor:
         """Reuse the first selecting layer's device plan for this step."""
         key = (
             PLAN_WORDS,
+            direct_limit,
             ctx_lens.data_ptr(),
             t,
             scan_qn,
@@ -3816,7 +3910,13 @@ class FloodgateScanRunner:
                 cache[key] = ctx_lens.new_empty((clusters, PLAN_WORDS))
             else:
                 cache[key] = scan_plan(
-                    ctx_lens[:t], scan_qn, clusters, idx_block_table, rows_per_request, page
+                    ctx_lens[:t],
+                    scan_qn,
+                    clusters,
+                    idx_block_table,
+                    rows_per_request,
+                    page,
+                    direct_limit,
                 )
         return cache[key]
 
@@ -3832,6 +3932,8 @@ class FloodgateScanRunner:
         scan_rows: int = 0,
         sample_stride: int = 8,
         max_clusters: int | None = None,
+        topk: int = 2048,
+        score_short_rows: bool = False,
     ) -> None:
         """Precompute the same scan slice and first-item pages used by run."""
         if sample_stride == 0:
@@ -3846,6 +3948,7 @@ class FloodgateScanRunner:
             idx_block_table,
             rows_per_request,
             page,
+            direct_limit=0 if score_short_rows else topk,
         )
 
     @staticmethod
@@ -3881,7 +3984,7 @@ class FloodgateScanRunner:
         """Return graph-stable FP16 scratch including compact samples and low-byte bins.
 
         Only sample positions are populated globally when a slice fits in shared memory.
-        Set TRTLLM_FLOODGATE_LOCAL_SCORES=0 to inspect every valid score.
+        Set TRTLLM_FLOODGATE_LOCAL_SCORES=0 to inspect all scored positions.
         """
         if sample_block == 1 and sample_stride > 0:
             m = -(-max_len // (8 * sample_stride)) * 8 * sample_stride
@@ -3931,6 +4034,7 @@ class FloodgateScanRunner:
         scan_plan_cache: dict | None = None,
         states_cleared: bool = False,
         inline_rescale: bool = False,
+        score_short_rows: bool = False,
         clear_states: torch.Tensor | None = None,
         request_lens: torch.Tensor | None = None,
         sample_z: float = 0.0,
@@ -3957,6 +4061,10 @@ class FloodgateScanRunner:
         [blocks, page, 1, 132] and INT32 causal lengths [T]. Both INT32 block
         tables are indexed by request. With pair_rows the even row owns a
         double-capacity union with membership in bits 29 and 30.
+
+        Groups whose longest causal length is at most topk bypass scoring.
+        Their score scratch stays untouched and their histogram and gate stay zero.
+        Set score_short_rows to inspect those rows' scores and histograms too.
 
         With inline_rescale, pass raw E4M3 queries and FP32, FP16 or BF16 weights.
         clear_states is a different contiguous INT32 [T, 288] buffer retired by
@@ -4165,6 +4273,9 @@ class FloodgateScanRunner:
             sample_block=sample_block,
             sample_z=sample_z,
             topk=topk,
+            direct_limit=0 if score_short_rows else topk,
+            single_scan=t == scan_qn,
+            wide_tail=inline_rescale and logical_q4 and t >= 256,
             scan_ring_stages=scan_stages + scan_ring_extra,
             scan_acc_stages=acc_stages,
             chunk_steps=chunk_steps,
@@ -4241,6 +4352,7 @@ class FloodgateScanRunner:
                 rows_per_request,
                 page,
                 prepare_step,
+                config.direct_limit,
             )
         if (
             lists is None

@@ -17,6 +17,7 @@ from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_fp8 import (
     SCAN_EVICT_FIRST_MIN_KEYS,
 )
 from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_plan import (
+    PLAN_BLOCK_IDS,
     PLAN_LIVE_KEYS,
     PLAN_WORDS,
     scan_plan,
@@ -256,7 +257,9 @@ def test_floodgate_scan_matches_fp32(
     def scan() -> None:
         cache = {} if planned else None
         if cache is not None:
-            FloodgateScanRunner.plan_scan(cache, ctx_lens, rows, idx_bt, page, rpr, rpr, 8, clusters)
+            FloodgateScanRunner.plan_scan(
+                cache, ctx_lens, rows, idx_bt, page, rpr, rpr, 8, clusters, score_short_rows=True
+            )
         FloodgateScanRunner.run(
             q,
             kv_pool,
@@ -284,6 +287,7 @@ def test_floodgate_scan_matches_fp32(
             scan_plan_cache=cache,
             max_clusters=clusters,
             scan_only=True,
+            score_short_rows=True,
             list_window=window,
             pdl=planned,
         )
@@ -497,6 +501,24 @@ def test_floodgate_rescale_weights(
         assert (unit[:-1] > 0).all() and unit[-1] == -1
 
 
+def test_floodgate_rescale_skips_direct_requests() -> None:
+    """Only requests which need Q4 scoring write rescaled operands. All states are reset."""
+    device = _triton_device()
+    lengths = torch.tensor([2048, 2049, 1, 4, 8500], device=device, dtype=torch.int32)
+    rows = 4 * lengths.numel()
+    q = torch.full((rows, 64, 128), 32.0, device=device).to(torch.float8_e4m3fn)
+    w = torch.ones((rows, 64), device=device)
+    states = lengths.new_full((rows, 288), -1)
+    expected_q, expected_w = rescale_fp8_tokens(q, w, w_dtype=torch.float16)
+    actual_q, actual_w = rescale_fp8_tokens(
+        q, w, w_dtype=torch.float16, clear=states, request_lens=lengths
+    )
+    active = (lengths > 2048).repeat_interleave(4)
+    assert torch.equal(actual_q.view(torch.uint8)[active], expected_q.view(torch.uint8)[active])
+    assert torch.equal(actual_w[active], expected_w[active])
+    assert not states.any()
+
+
 @pytest.mark.parametrize("total", [614399, 614400, 614401])
 def test_scan_plan_live_keys(total: int) -> None:
     """Only the longest causal row per request counts toward the eviction threshold."""
@@ -513,6 +535,208 @@ def test_scan_plan_live_keys(total: int) -> None:
     assert plan.shape == (76, 168)
     assert (plan[:, PLAN_LIVE_KEYS] == total).all()
     assert (plan[:, PLAN_LIVE_KEYS] >= SCAN_EVICT_FIRST_MIN_KEYS).eq(total >= 614400).all()
+
+
+def test_floodgate_direct_plan() -> None:
+    """Check the partition and plan cache when short rows separate two scored ranges."""
+    device = _triton_device()
+    requests = torch.tensor(
+        [8500] + [4] * 35 + [2048, 2049, 2112, 1], device=device, dtype=torch.int32
+    )
+    lens = (requests[:, None] + torch.arange(-3, 1, device=device, dtype=torch.int32)).flatten()
+    table = requests.new_zeros((len(requests), 133))
+    table[:, 0] = torch.arange(len(requests), device=device)
+    cache = {}
+    for topk, diagnostic in [(2048, False), (1024, False), (2048, True)]:
+        FloodgateScanRunner.plan_scan(
+            cache,
+            lens,
+            len(lens),
+            table,
+            64,
+            4,
+            4,
+            max_clusters=76,
+            topk=topk,
+            score_short_rows=diagnostic,
+        )
+        plan = next(reversed(cache.values()))
+        steps = (requests + 255) // 256
+        if not diagnostic:
+            steps[requests <= topk] = 0
+        ends = steps.cumsum(0)
+        bounds = torch.arange(77, device=device) * ends[-1] // 76
+        owners = torch.searchsorted(ends, bounds[:-1], right=True)
+        expected = torch.stack(
+            (owners, bounds[:-1] - (ends - steps)[owners], bounds[:-1], bounds[1:]), dim=1
+        )
+        assert torch.equal(plan[:, :4], expected)
+        assert (plan[:, PLAN_LIVE_KEYS] == requests.sum()).all()
+    assert len(cache) == 3
+
+    lens.fill_(2048)
+    empty = scan_plan(lens, 4, 76, table, 4, 64)
+    assert (empty[:, 0] == len(requests)).all()
+    assert not empty[:, 1:4].any()
+    assert not empty[:, PLAN_BLOCK_IDS:PLAN_LIVE_KEYS].any()
+
+
+@pytest.mark.parametrize("batch,ctx", [(64, 8192), (32, 32768)])
+@pytest.mark.parametrize("inline", [False, True])
+def test_floodgate_q4_replay(batch: int, ctx: int, inline: bool) -> None:
+    """Replay the same producer and consumer as requests finish, including an empty scan."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(166)
+    runner = FloodgateScanRunner
+    clusters = min(runner.cta_pairs(), 76)
+    rows, cap, page = batch * 4, 8192, 64
+    pages = math.ceil(max(ctx, 8500) / page)
+    # Share a small pool of index pages but use distinct, permuted MLA pages per request.
+    idx_bt = torch.arange(pages, device=device, dtype=torch.int32).repeat(batch, 1)
+    mla_bt = torch.randperm(batch * pages, device=device, dtype=torch.int32, generator=gen).view(
+        batch, pages
+    )
+    packed = torch.empty(pages, page * 132, dtype=torch.uint8, device=device)
+    keys = torch.randn(pages, page * 128, device=device, generator=gen) * 0.5
+    packed[:, : page * 128] = keys.to(torch.float8_e4m3fn).view(torch.uint8)
+    packed[:, page * 128 :].view(torch.float32).uniform_(0.5, 1, generator=gen)
+    idx_kv = packed.view(-1, page, 1, 132)
+    iq = (torch.randn(rows, 64, 128, device=device, generator=gen) * 8).to(torch.float8_e4m3fn)
+    iw = torch.randn(rows, 64, device=device, generator=gen)
+    ref_q, ref_w = rescale_fp8_tokens(iq, iw, w_dtype=torch.float16)
+    q = iq.new_empty(rows, 128, 576)
+    pool = iq.new_empty(1, 576)
+    out = iq.new_empty((rows, 128, 512), dtype=torch.bfloat16)
+    requests = idx_bt.new_full((batch,), ctx)
+    offsets = torch.arange(-3, 1, device=device, dtype=torch.int32)
+    lens = idx_bt.new_empty(rows)
+    scores = runner.scores_buffer(rows, pages * page, device, 8)
+    cache = {}
+    clear = idx_bt.new_empty(rows, 288)
+    first, cached, reference = [runner.scratch(rows, cap, device) for _ in range(3)]
+
+    def scan(buffers: tuple[torch.Tensor, torch.Tensor], *, prepare: bool = False) -> None:
+        lists, states = buffers
+        lists.fill_(-1)
+        diagnostic = buffers is reference
+        if diagnostic:
+            idx_q, idx_w = ref_q, ref_w
+        elif inline:
+            idx_q, idx_w = iq, iw
+        else:
+            idx_q, idx_w = rescale_fp8_tokens(
+                iq, iw, w_dtype=torch.float16, clear=states, request_lens=requests
+            )
+        runner.run(
+            q,
+            pool,
+            mla_bt,
+            idx_q,
+            idx_w,
+            None,
+            idx_kv,
+            idx_bt,
+            lens,
+            out,
+            1.0,
+            cap,
+            lists=lists,
+            states=states,
+            sample_z=0.5,
+            rows_per_request=4,
+            scan_rows=4,
+            max_clusters=clusters,
+            mla_block_scale=2,
+            mla_block_offset=1,
+            pdl=True,
+            scan_plan_cache=None if diagnostic else cache,
+            inline_rescale=inline and not diagnostic,
+            score_short_rows=diagnostic,
+            states_cleared=not inline and not diagnostic,
+            clear_states=clear if inline and not diagnostic else None,
+            request_lens=requests if prepare else None,
+        )
+
+    def step() -> None:
+        scan(first, prepare=True)
+        scan(cached)
+
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    cases = [[ctx] * batch]
+    if batch == 64:
+        cases.extend([[8500] * 47 + [pad] * 17 for pad in (4, 1)])
+        cases.append([8500] + [4] * 40 + [2112, 2049, 2048] + [8500] * 20)
+        cases.append([1, 4, 1024, 2048] * 16)
+    for lengths in cases:
+        requests.copy_(requests.new_tensor(lengths))
+        expected_lens = (requests[:, None] + offsets).clamp_min(0).flatten()
+        direct = (requests <= 2048).repeat_interleave(4)
+        lens.copy_(expected_lens)
+        scan(reference)
+        ref_lists, ref_states = reference
+        expected_plan = scan_plan(lens, 4, clusters, idx_bt, 4, page)
+        scores.fill_(torch.nan)
+        lens.fill_(-1)
+        clear.fill_(-1)
+        plan = next(iter(cache.values()))
+        plan.fill_(-1)
+        graph.replay()
+        assert torch.equal(lens, expected_lens)
+        assert torch.equal(plan[:, : PLAN_LIVE_KEYS + 1], expected_plan[:, : PLAN_LIVE_KEYS + 1])
+        if inline:
+            assert not clear.any()
+        assert torch.isnan(scores[direct]).all()
+        positions = torch.arange(2048, dtype=torch.int32, device=device)
+        blocks = mla_bt.repeat_interleave(4, dim=0)[direct][:, positions // page]
+        ids = (blocks * 2 + 1) * page + positions % page
+        ids.masked_fill_(positions >= expected_lens[direct, None], -1)
+        for lists, states in (first, cached):
+            assert torch.equal(states[~direct], ref_states[~direct])
+            assert torch.equal(lists[~direct].sort().values, ref_lists[~direct].sort().values)
+            assert torch.equal(states[direct, 0], expected_lens[direct])
+            assert not states[direct, 1:].any()
+            assert torch.equal(lists[direct, :2048].sort().values, ids.sort().values)
+            assert (lists[direct, 2048:] == -1).all()
+
+
+def test_floodgate_direct_pairs() -> None:
+    """A Q2 union belongs to the even query, with the final key exclusive to its peer."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+    inp = _make_decode_inputs(2, 4, 2048, 64, 32)
+    table = inp["idx_bt"]
+    lens = inp["kv_lens"]
+    lens[:4] = lens.new_tensor([-2, -1, 0, 1])
+    lists, states = FloodgateScanRunner.run(
+        inp["q"],
+        inp["kv_pool"],
+        table,
+        inp["iq"],
+        inp["iw"],
+        None,
+        inp["idx_kv"],
+        table,
+        lens,
+        inp["q"].new_empty((8, 64, 512), dtype=torch.bfloat16),
+        inp["scale"],
+        2048,
+        rows_per_request=4,
+        scan_rows=2,
+        pair_rows=True,
+    )
+    assert not states[1::2].any()
+    assert torch.equal(states[::2, 0], lens[1::2].clamp_min(0))
+    for row in (2, 4, 6):
+        length = int(lens[row + 1])
+        ids = torch.arange(length, dtype=torch.int32, device=lens.device) + (row // 4) * 2048
+        ids |= 3 << 29
+        ids[-1] ^= 1 << 29
+        assert torch.equal(lists[row, :length].sort().values, ids.sort().values)
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 21, 24, 61])
@@ -718,16 +942,23 @@ def test_floodgate_inline_rescale(
             check()
 
 
-@pytest.mark.parametrize("inline", [False, True])
-def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
-    """Exercise the serial forward and direct runner with one plan per metadata step."""
+@pytest.mark.parametrize("mode", ["inline", "serial", "overlap"])
+def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """Exercise both forward schedules and the direct runner with one plan per step."""
     from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import fp8_shift, scan_fp8
+    from tensorrt_llm._torch.modules import multi_stream_utils
+
+    inline = mode == "inline"
+    overlap = mode == "overlap"
+    fork = Mock(side_effect=lambda main, aux, *_: (main(), aux()))
+    monkeypatch.setattr(multi_stream_utils, "maybe_execute_in_parallel", fork)
+    monkeypatch.setattr(multi_stream_utils, "do_multi_stream", lambda: True)
 
     monkeypatch.delenv(fg.SCAN_PLAN_ENV, raising=False)
     monkeypatch.setenv(fg.SCAN_ROWS_ENV, "4")
     monkeypatch.setenv(fg.PAIR_ROWS_ENV, "1")
     monkeypatch.setenv(fg.STRIDE_ENV, "8")
-    if inline:
+    if inline or overlap:
         monkeypatch.delenv(fg.INLINE_RESCALE_ENV, raising=False)
     else:
         monkeypatch.setenv(fg.INLINE_RESCALE_ENV, "0")
@@ -741,7 +972,7 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
             FloodgateScanRunner._planned(
                 kwargs["scan_plan_cache"],
                 args[8],
-                4,
+                rows,
                 4,
                 76,
                 args[7],
@@ -754,14 +985,16 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
     monkeypatch.setattr(FloodgateScanRunner, "run", scan)
     attend = Mock()
     monkeypatch.setattr(VarlenSparseMlaDecodeRunner, "run", attend)
-    rows, heads = 4, 48
+    batch, heads, idx_heads = (32, 128, 64) if overlap else (1, 48, 32)
+    rows = batch * 4
     q = torch.empty(rows, heads, 192, device="cpu", dtype=torch.bfloat16)
     out = q.new_empty(rows, heads, 128)
-    iq = q.new_empty(rows + 2, 33, 128, dtype=torch.float8_e4m3fn)[:, :32]
-    iw = q.new_empty(rows + 2, 32, dtype=torch.float32)
+    padded = idx_heads if overlap else idx_heads + 1
+    iq = q.new_empty(rows + 2, padded, 128, dtype=torch.float8_e4m3fn)[:, :idx_heads]
+    iw = q.new_empty(rows + 2, idx_heads, dtype=torch.float32)
     rescale = Mock(return_value=(iq[2:].contiguous(), iw[2:].half()))
     monkeypatch.setattr(fp8_shift, "rescale_fp8_tokens", rescale)
-    table = q.new_zeros((1, 64), dtype=torch.int32)
+    table = q.new_zeros((batch, 64), dtype=torch.int32)
     manager = SimpleNamespace(
         tokens_per_block=64,
         max_seq_len=4096,
@@ -769,12 +1002,12 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
         get_indexer_k_cache_buffers=lambda _: q.new_empty(1, 64, 1, 132, dtype=torch.uint8),
     )
     md = SimpleNamespace(
-        num_seqs=1,
-        num_generations=1,
+        num_seqs=batch,
+        num_generations=batch,
         num_contexts=0,
         num_ctx_tokens=2,
         kv_cache_manager=manager,
-        kv_lens_cuda=table.new_full((1,), 4096),
+        kv_lens_cuda=table.new_full((batch,), 4096),
         indexer_k_cache_block_offsets=table,
         _cached_block_table_gen=table,
         _cached_pool_view=iq.new_empty(1, 576),
@@ -787,7 +1020,7 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
         assert not planner.called
 
     mqa = SimpleNamespace(
-        indexer=SimpleNamespace(layer_idx=0, index_topk=2048, n_heads=32),
+        indexer=SimpleNamespace(layer_idx=0, index_topk=2048, n_heads=idx_heads),
         get_local_layer_idx=lambda _: 0,
         mla_rope_generation=rope,
     )
@@ -806,6 +1039,8 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
         _bmm_bf16_out=Mock(),
         _absorption_v_up_override=lambda *_: True,
         pp_mapping=object(),
+        aux_stream=object(),
+        ln_events=(object(), object()),
     )
     intermediates = (iq, None, None, iw, None)
     stack = [SimpleNamespace(**vars(mla), layer_idx=i) for i in range(2)]
@@ -814,6 +1049,7 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
     for layer, mla in enumerate(stack):
         mqa.indexer.layer_idx = layer
         fg.forward_generation(mla, q, q, q, md, out, indexer_intermediates=intermediates)
+        assert fork.call_count == (layer + 1 if overlap else 0)
         assert scan.call_args.kwargs["scan_plan_cache"] is cache
         assert not scan.call_args.kwargs["pair_rows"]
         assert scan.call_args.kwargs["inline_rescale"] == inline
@@ -824,7 +1060,12 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
             assert scan.call_args.args[3].data_ptr() == iq[2:].data_ptr()
             assert scan.call_args.args[4].data_ptr() == iw[2:].data_ptr()
         else:
-            assert rescale.call_count == layer + 1 and rescale.call_args.kwargs["pdl"]
+            assert rescale.call_count == layer + 1
+            assert rescale.call_args.kwargs["pdl"] == (not overlap)
+            if overlap:
+                passed_lens = rescale.call_args.kwargs["request_lens"]
+                assert passed_lens.data_ptr() == md.kv_lens_cuda.data_ptr()
+                assert rescale.call_args.kwargs["topk"] == 2048
             assert rescale.call_args.kwargs["clear"] is scan.call_args.kwargs["states"]
             assert rescale.call_args.args[0].is_contiguous()
             assert scan.call_args.args[3] is rescale.return_value[0]
@@ -838,7 +1079,7 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
         assert attend.call_args.kwargs["states"] is active
         assert attend.call_args.kwargs["attend_epoch"] == 1
         # Use the actual runner's key with the exact inputs forwarded to K1.
-        FloodgateScanRunner.plan_scan(cache, scan.call_args.args[8], rows, table, 64, rows, rows)
+        FloodgateScanRunner.plan_scan(cache, scan.call_args.args[8], rows, table, 64, 4, 4)
     assert len(cache) == 1 and not planner.called
     md._floodgate_step = None
     assert fg._scan_plan_cache(md) == {} and fg._scan_plan_cache(md) is not cache
@@ -849,7 +1090,14 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
     fg.run(single, md, intermediates, iq.new_empty(rows, heads, 576))
     assert scan.call_args.kwargs["clear_states"] is None
     assert scan.call_args.kwargs["scan_plan_cache"] is None
-    assert rescale.call_count == (0 if inline else 3)
+    assert rescale.call_count == {"inline": 0, "overlap": 2, "serial": 3}[mode]
+    if overlap:
+        for value in ("1", "0"):
+            monkeypatch.setenv(fg.INLINE_RESCALE_ENV, value)
+            assert not fg._overlap_rescale(mla, md, rows, intermediates)
+        monkeypatch.delenv(fg.INLINE_RESCALE_ENV)
+        monkeypatch.setattr(multi_stream_utils, "do_multi_stream", lambda: False)
+        assert not fg._overlap_rescale(mla, md, rows, intermediates)
 
 
 def test_opt_in_disabled_by_default(monkeypatch):

@@ -6,10 +6,10 @@ Replaces exact top-k sorting and index remapping on Blackwell (SM100 / SM103, FP
 with a stateless 1/8 sampled threshold gate fused into the FP8 indexer scan kernel:
 
 1. Kernel 1 (:func:`run_scan_only`, ``blackwell/floodgate/scan_fp8.py``):
-   Scores all keys with FP8 MMA (keeping scores in 63-64 KiB CTA-local SMEM when a slice fits,
-   with device-side global FP16 scratch fallback), estimates per-row threshold via a 1/8 sampled
-   256-bin histogram + low-byte refinement (``z=0.5``), filters ``s(k) >= g``, and emits global
-   KV-pool row indices (``topk_indices_global``) plus per-row counts (``kept_counts_view``)
+   Maps short rows directly. Scores longer rows with FP8 MMA (keeping scores in 63-64 KiB
+   CTA-local SMEM when a slice fits, with global FP16 scratch fallback), estimates the threshold
+   via a 1/8 sampled 256-bin histogram + low-byte refinement (``z=0.5``), filters ``s(k) >= g``,
+   and emits global KV-pool row indices (``topk_indices_global``) plus per-row counts (``kept_counts_view``)
    directly — zero remap kernel and zero persistent algorithm state.
 2. Kernel 2 (:func:`run_attend_only`, ``blackwell/sparse_mla/varlen_decode_fp8.py``):
    Temporary variable-length FP8 sparse MLA decode kernel consuming :class:`FloodgateSelection`,
@@ -44,6 +44,7 @@ DEFAULT_STRIDE = 8
 DEFAULT_Z = 0.5
 WIDE_SCAN_TOKENS_32 = 400_000
 WIDE_SCAN_TOKENS_64 = 200_000
+OVERLAP_Q4_MIN_ROWS = 128
 
 
 @dataclasses.dataclass
@@ -391,11 +392,71 @@ def run_attend_only(
     )  # fmt: skip
 
 
+_PreparedIndexer = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def _overlap_rescale(mla, md, rows: int, indexer_intermediates) -> bool:
+    """Overlap rescaling with Q absorption for large, contiguous 4 x 64 scans.
+
+    Other shapes use the inline producer. The explicit 0 and 1 overrides keep
+    the serial and inline schedules independent of CUDA graph capture.
+    """
+    indexer = mla.mqa.indexer
+    if (
+        rows < OVERLAP_Q4_MIN_ROWS
+        or rows != 4 * md.num_generations
+        or indexer is None
+        or indexer.n_heads != 64
+        or os.environ.get(INLINE_RESCALE_ENV, "auto") != "auto"
+        or getattr(mla, "aux_stream", None) is None
+        or not _wide_scan(md, 4, indexer.n_heads)
+        or not indexer_intermediates[0].is_contiguous()
+        or not indexer_intermediates[3].is_contiguous()
+    ):
+        return False
+    from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
+
+    return do_multi_stream()
+
+
+def _rescale_indexer(
+    md,
+    indexer_intermediates,
+    lists: torch.Tensor,
+    states: torch.Tensor,
+    *,
+    topk: int,
+    overlap: bool,
+) -> _PreparedIndexer:
+    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import (
+        rescale_fp8_tokens,
+    )
+
+    start = md.num_ctx_tokens
+    end = start + lists.shape[0]
+    lengths = None
+    if overlap:
+        lengths = md.kv_lens_cuda[md.num_contexts : md.num_contexts + md.num_generations]
+    q_fp8, _, _, weights, _ = indexer_intermediates
+    idx_q, idx_w = rescale_fp8_tokens(
+        q_fp8[start:end].contiguous(),
+        weights[start:end],
+        w_dtype=torch.float16,
+        clear=states,
+        pdl=not overlap and _pdl(),
+        request_lens=lengths,
+        topk=topk,
+    )
+    return idx_q, idx_w, lists, states
+
+
 def run(
     mla,
     attn_metadata,
     indexer_intermediates,
     quant_q_buffer: torch.Tensor,
+    *,
+    prepared: _PreparedIndexer | None = None,
 ) -> torch.Tensor:
     """Execute Floodgate decode for a selecting or shared DSA MLA layer."""
     from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_fp8 import (
@@ -434,22 +495,22 @@ def run(
     indexer = mqa.indexer
     stride, z = _policy(manager)
     topk = indexer.index_topk
-    inline_rescale = os.environ.get(INLINE_RESCALE_ENV, "1") != "0"
-    lists, states, clear_states = _scratch_ring(
-        mla, rows, q.device, _list_cap(manager, topk), inline_rescale=inline_rescale
-    )
-    q_fp8, _, _, weights, _ = indexer_intermediates
-    start = md.num_ctx_tokens
-    idx_q = q_fp8[start : start + rows]
-    idx_w = weights[start : start + rows]
-    if not inline_rescale:
-        from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import (
-            rescale_fp8_tokens,
+    inline_rescale = prepared is None and os.environ.get(INLINE_RESCALE_ENV, "auto") != "0"
+    if prepared is None:
+        lists, states, clear_states = _scratch_ring(
+            mla, rows, q.device, _list_cap(manager, topk), inline_rescale=inline_rescale
         )
-
-        idx_q, idx_w = rescale_fp8_tokens(
-            idx_q.contiguous(), idx_w, w_dtype=torch.float16, clear=states, pdl=_pdl()
-        )
+        if inline_rescale:
+            start = md.num_ctx_tokens
+            q_fp8, _, _, weights, _ = indexer_intermediates
+            idx_q, idx_w = q_fp8[start : start + rows], weights[start : start + rows]
+        else:
+            idx_q, idx_w, _, _ = _rescale_indexer(
+                md, indexer_intermediates, lists, states, topk=topk, overlap=False
+            )
+    else:
+        idx_q, idx_w, lists, states = prepared
+        clear_states = None
     idx_kv = manager.get_indexer_k_cache_buffers(indexer.layer_idx)
     idx_bt = _index_block_table(md)
     request_lens = None
@@ -507,24 +568,44 @@ def forward_generation(
         device=q.device,
     )
 
-    q_nope_out = fused_q[..., : mla.kv_lora_rank].transpose(0, 1)
-    if mla.k_b_proj_trans.dtype == torch.bfloat16:
-        mla._bmm_bf16_out(
-            q_nope.transpose(0, 1),
-            mla.k_b_proj_trans,
-            mla.k_b_proj_trans.transpose(1, 2),
-            q_nope_out,
-            mla._locality_domain_k_b_proj_trans_shards,
+    def absorb_q() -> None:
+        q_nope_out = fused_q[..., : mla.kv_lora_rank].transpose(0, 1)
+        if mla.k_b_proj_trans.dtype == torch.bfloat16:
+            mla._bmm_bf16_out(
+                q_nope.transpose(0, 1),
+                mla.k_b_proj_trans,
+                mla.k_b_proj_trans.transpose(1, 2),
+                q_nope_out,
+                mla._locality_domain_k_b_proj_trans_shards,
+            )
+        else:
+            fp8_block_scaling_bmm_out(
+                q_nope,
+                mla.k_b_proj_trans,
+                mla.k_b_proj_trans_scale,
+                q_nope_out,
+                mla.k_b_proj_trans_dequant,
+                mla.use_cute_dsl_blockscaling_bmm,
+            )
+
+    prepared = None
+    if _overlap_rescale(mla, attn_metadata, num_tokens, indexer_intermediates):
+        from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
+
+        topk = mla.mqa.indexer.index_topk
+        cap = _list_cap(attn_metadata.kv_cache_manager, topk)
+        lists, states, _ = _scratch_ring(mla, num_tokens, q.device, cap, inline_rescale=False)
+
+        def prepare_indexer() -> _PreparedIndexer:
+            return _rescale_indexer(
+                attn_metadata, indexer_intermediates, lists, states, topk=topk, overlap=True
+            )
+
+        _, prepared = maybe_execute_in_parallel(
+            absorb_q, prepare_indexer, mla.ln_events[0], mla.ln_events[1], mla.aux_stream
         )
     else:
-        fp8_block_scaling_bmm_out(
-            q_nope,
-            mla.k_b_proj_trans,
-            mla.k_b_proj_trans_scale,
-            q_nope_out,
-            mla.k_b_proj_trans_dequant,
-            mla.use_cute_dsl_blockscaling_bmm,
-        )
+        absorb_q()
 
     num_seqs = attn_metadata.num_seqs
     cu_q = torch.empty(num_seqs + 1, dtype=torch.int32, device=q.device)
@@ -545,7 +626,9 @@ def forward_generation(
         quant_q_buffer,
     )
 
-    attn_out_latent = run(mla, attn_metadata, indexer_intermediates, quant_q_buffer)
+    attn_out_latent = run(
+        mla, attn_metadata, indexer_intermediates, quant_q_buffer, prepared=prepared
+    )
     fused_q = None
     attn_out_latent = attn_out_latent.view([-1, mla.num_heads_tp_cp, mla.kv_lora_rank])
     attn_output = output.view([num_tokens, mla.num_heads_tp_cp, mla.v_head_dim])

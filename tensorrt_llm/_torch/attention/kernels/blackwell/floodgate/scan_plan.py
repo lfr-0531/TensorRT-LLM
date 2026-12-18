@@ -32,6 +32,7 @@ def _scan_plan_kernel(
     scan_qn: tl.constexpr,
     rows_per_scan_request: tl.constexpr,
     page: tl.constexpr,
+    topk: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     c = tl.program_id(0)
@@ -41,7 +42,7 @@ def _scan_plan_kernel(
     lens = tl.load(lens_ptr + s * scan_qn + scan_qn - 1, mask=valid, other=0)
     live_keys = tl.sum(lens, axis=0)
     n = (((lens + _SCAN_TILE - 1) // _SCAN_TILE + 1) // 2).to(tl.int32)
-    n = tl.where(valid, n, 0)
+    n = tl.where(valid & (lens > topk), n, 0)
     incl = tl.cumsum(n, axis=0)
     total = tl.sum(n, axis=0)
     p0 = (c * total) // clusters
@@ -70,7 +71,7 @@ def _scan_plan_kernel(
     for k in tl.static_range(2):
         pg = (2 * (off0 + i // ppt) + k) * ppt + i % ppt
         pg = tl.maximum(tl.minimum(pg, n_pages - 1), 0)
-        blk = tl.load(bt_ptr + req * bt_stride + pg)
+        blk = tl.load(bt_ptr + req * bt_stride + pg, mask=row0 < batch, other=0)
         tl.store(base + _PLAN_BLOCK_IDS + k * _PLAN_BLOCKS + i, blk)
 
 
@@ -81,10 +82,12 @@ def scan_plan(
     idx_block_table: torch.Tensor,
     rows_per_request: int,
     page: int,
+    topk: int = 2048,
 ) -> torch.Tensor:
     """Return an int32 plan of shape ``[clusters, PLAN_WORDS]`` without host synchronization.
 
     Each scan row covers ``scan_qn`` consecutive queries in the int32 ``ctx_lens`` vector.
+    Only scan rows longer than topk contribute steps to the partition.
     Each CTA pair gets its first row and step, its range of pair steps, 32 scan lengths
     padded with the last length, and first-item block IDs from ``idx_block_table`` with
     ``page`` keys per block. The sum of scan lengths counts live keys once per request
@@ -96,6 +99,6 @@ def scan_plan(
     _scan_plan_kernel[(clusters,)](
         ctx_lens, plan, idx_block_table, idx_block_table.stride(0), batch, clusters,
         scan_qn=scan_qn, rows_per_scan_request=rows_per_request // scan_qn, page=page,
-        BLOCK=block,
+        topk=topk, BLOCK=block,
     )  # fmt: skip
     return plan
