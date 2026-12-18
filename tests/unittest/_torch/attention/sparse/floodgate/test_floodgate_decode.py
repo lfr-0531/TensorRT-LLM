@@ -408,9 +408,10 @@ def test_floodgate_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
         n_heads=32,
         top_k=SimpleNamespace(needs_gvr_prior=False),
     )
+    monkeypatch.setenv(fg.PAIR_ROWS_ENV, "auto")
     assert fg._indexer_applies(indexer, md, 4)
-    assert not FloodgateScanRunner.default_pair_rows(48, 4, 4, 8)
-    assert FloodgateScanRunner.default_pair_rows(64, 4, 4, 8)
+    assert not FloodgateScanRunner.default_pair_rows(48, 4, 4, 8, 16)
+    assert FloodgateScanRunner.default_pair_rows(64, 4, 4, 8, 16)
     for heads, n in [(0, 1), (48, 1), (8, 1), (64, 5)]:
         indexer.n_heads = heads
         assert not fg._indexer_applies(indexer, md, n)
@@ -514,7 +515,211 @@ def test_scan_plan_live_keys(total: int) -> None:
     assert (plan[:, PLAN_LIVE_KEYS] >= SCAN_EVICT_FIRST_MIN_KEYS).eq(total >= 614400).all()
 
 
-def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("count", [1, 2, 3, 21, 24, 61])
+def test_floodgate_state_ring(count: int) -> None:
+    """Simulate eager warmup and fixed-pointer graph replay, including the last-to-first edge."""
+    owner = object()
+    layers = []
+    for i in range(count):
+        for shared in (False, True):
+            mla = SimpleNamespace(
+                pp_mapping=owner,
+                layer_idx=2 * i + int(shared),
+                mqa=SimpleNamespace(indexer=None if shared else SimpleNamespace(n_heads=32)),
+            )
+            fg.register_layer(mla)
+            if shared:
+                assert not hasattr(mla, "_floodgate_selector")
+            else:
+                fg.register_layer(mla)
+                layers.append(mla)
+
+    def capture(rows: int) -> list:
+        return [
+            fg._scratch_ring(layer, rows, torch.device("cpu"), 128, inline_rescale=True)
+            for layer in layers
+        ]
+
+    def step(bindings: list, epoch: int) -> None:
+        previous = bindings[-1][1]
+        for i, (lists, active, retired) in enumerate(bindings):
+            assert lists.data_ptr() == bindings[0][0].data_ptr()
+            if count == 1:
+                assert retired is None
+                # The single-selector path invokes run with states_cleared=False.
+                active.zero_()
+            else:
+                assert retired.data_ptr() == previous.data_ptr() != active.data_ptr()
+                if i or epoch:
+                    assert torch.all(retired == (epoch * count + i))
+                retired.zero_()
+            assert not active.any()
+            active.fill_(epoch * count + i + 1)
+            # A shared K2 consumes the same selection and cannot advance the ring.
+            assert torch.all(active == (epoch * count + i + 1))
+            previous = active
+
+    warm = capture(4)
+    step(warm, 0)
+    step(capture(8), 0)
+    graph = capture(4)
+    assert len({active.data_ptr() for _, active, _ in graph}) == (
+        1 if count == 1 else 2 + count % 2
+    )
+    for epoch in range(1, 4):
+        step(graph, epoch)
+    step(capture(4), 4)
+    if count > 1:
+        # A partial eager pass must not poison the next complete forward.
+        _, active, _ = fg._scratch_ring(layers[0], 4, torch.device("cpu"), 128, inline_rescale=True)
+        active.fill_(-1)
+        step(capture(4), 0)
+
+    other = SimpleNamespace(pp_mapping=object(), layer_idx=0, mqa=layers[0].mqa)
+    fg.register_layer(other)
+    assert other._floodgate_selector[0] is not layers[0]._floodgate_selector[0]
+    assert layers[-1]._floodgate_selector[0].selectors == count
+
+
+@pytest.mark.parametrize("n", [2, 4])
+def test_floodgate_pair_rows_threshold(n: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    for mode in ("auto", "0", "1"):
+        monkeypatch.setenv(fg.PAIR_ROWS_ENV, mode)
+        for rows in (4, 8, 12, 16, 32, 64, 256):
+            for scan_rows in (0, n):
+                expected = rows >= 16 if mode == "auto" else mode == "1"
+                assert FloodgateScanRunner.default_pair_rows(64, n, scan_rows, 8, rows) == expected
+                assert not FloodgateScanRunner.default_pair_rows(128, n, scan_rows, 8, rows)
+                assert not FloodgateScanRunner.default_pair_rows(64, 1, 0, 8, rows)
+
+
+@pytest.mark.parametrize(
+    "dtype,idx_heads,rpr,paired,pdl",
+    [
+        (torch.float32, 64, 1, False, True),
+        (torch.float16, 64, 4, False, False),
+        (torch.bfloat16, 32, 4, True, True),
+        (torch.float32, 32, 2, False, True),
+    ],
+)
+def test_floodgate_inline_rescale(
+    dtype: torch.dtype,
+    idx_heads: int,
+    rpr: int,
+    paired: bool,
+    pdl: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compare both the plan-producing and plan-consuming kernels with standalone rescaling."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_LOCAL_SCORES", "0")
+    # One cluster forces wraps of the three SMEM item slots, and two chunks per row.
+    batch, length, cap = 5, 4352, 8192
+    heads = 64 if idx_heads == 32 else 128
+    inp = _make_decode_inputs(batch, rpr, length, heads, idx_heads)
+    rows = inp["rows"]
+    q = inp["q"]
+    device = q.device
+    gen = torch.Generator(device=device).manual_seed(182)
+    raw = torch.randn((rows, idx_heads + 1, 128), generator=gen, device=device)
+    raw *= torch.rand((rows, idx_heads + 1, 1), generator=gen, device=device) * 110
+    raw[:, 0] = 448
+    raw[:, 1, :8] = torch.arange(8, device=device) * (2**-9)
+    raw[:, 2] = 0
+    iq = raw.clamp(-448, 448).to(torch.float8_e4m3fn)[:, :-1]
+    assert not iq.is_contiguous()
+    iw = torch.randn((rows, idx_heads), generator=gen, device=device).to(dtype)
+    iw[0, 0] = 65504
+    if idx_heads == 64:
+        iq[1].view(torch.uint8).zero_()
+        # The two half-ULPs must not change the unit. Keep head zero visible in the scores.
+        iq[1, 0].view(torch.uint8).fill_(0x30)
+        iw[1].zero_()
+        iw[1, 0] = 1
+        iw[1, 16] = iw[1, 48] = 2**-24
+    runner = FloodgateScanRunner
+    out = q.new_empty((rows, heads, 512), dtype=torch.bfloat16)
+    lists, states = runner.scratch(rows, cap, device)
+    ref_q, ref_w = rescale_fp8_tokens(iq.contiguous(), iw, w_dtype=torch.float16, clear=states)
+    assert not torch.equal(ref_q.view(torch.uint8), iq.view(torch.uint8))
+    lengths = inp["kv_lens"]
+    table = inp["idx_bt"]
+    scores = runner.scores_buffer(rows, length, device, 8)
+    cache = {}
+    poison = 0x5A5A5A5A
+    guard = torch.full((rows * 288 + 8,), poison, device=device, dtype=torch.int32)
+    clear = guard[4:-4].view(rows, 288)
+    actual_lens = lengths.clone() if rpr == 1 else torch.zeros_like(lengths)
+    request_lens = actual_lens if rpr == 1 else lengths[rpr - 1 :: rpr].contiguous()
+
+    def scan(inline: bool, first: bool = False) -> None:
+        lists.fill_(-1)
+        scores.zero_()
+        runner.run(
+            q,
+            inp["kv_pool"],
+            table,
+            iq if inline else ref_q,
+            iw if inline else ref_w,
+            None,
+            inp["idx_kv"],
+            table,
+            actual_lens if inline else lengths,
+            out,
+            inp["scale"],
+            cap,
+            lists=lists,
+            states=states,
+            states_cleared=True,
+            max_clusters=1,
+            rows_per_request=rpr,
+            scan_rows=rpr,
+            sample_z=0.5,
+            pdl=pdl,
+            pair_rows=paired,
+            scan_plan_cache=cache if inline else {},
+            inline_rescale=inline,
+            clear_states=clear if inline else None,
+            request_lens=request_lens if first else None,
+        )
+
+    scan(False)
+    expected = (scores.view(torch.int16).clone(), states.clone(), lists.sort().values)
+    ref_plan = scan_plan(lengths, rpr, 1, table, rpr, 64)
+
+    def check() -> None:
+        assert not clear.any() and (guard[:4] == poison).all() and (guard[-4:] == poison).all()
+        assert torch.equal(actual_lens, lengths)
+        assert torch.equal(scores.view(torch.int16), expected[0])
+        assert torch.equal(states, expected[1])
+        assert torch.equal(lists.sort().values, expected[2])
+        assert len(cache) == 1
+        plan = next(iter(cache.values()))
+        assert torch.equal(plan[:, : PLAN_LIVE_KEYS + 1], ref_plan[:, : PLAN_LIVE_KEYS + 1])
+
+    for first in (True, False):
+        states.zero_()
+        clear.fill_(poison)
+        scan(True, first)
+        check()
+
+    if paired:
+        # Replay the producer at fixed addresses with all its outputs poisoned.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            scan(True, True)
+        for _ in range(2):
+            states.zero_()
+            clear.fill_(poison)
+            actual_lens.fill_(-1)
+            next(iter(cache.values())).fill_(-1)
+            graph.replay()
+            check()
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, inline: bool) -> None:
     """Exercise the serial forward and direct runner with one plan per metadata step."""
     from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import fp8_shift, scan_fp8
 
@@ -522,19 +727,39 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(fg.SCAN_ROWS_ENV, "4")
     monkeypatch.setenv(fg.PAIR_ROWS_ENV, "1")
     monkeypatch.setenv(fg.STRIDE_ENV, "8")
-    monkeypatch.setattr(fg, "_buffers", {})
+    if inline:
+        monkeypatch.delenv(fg.INLINE_RESCALE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(fg.INLINE_RESCALE_ENV, "0")
+    monkeypatch.setenv(fg.PDL_ENV, "1")
     monkeypatch.setattr(FloodgateScanRunner, "_max_clusters", 76)
     planner = Mock(return_value=torch.empty((76, PLAN_WORDS), dtype=torch.int32, device="cpu"))
     monkeypatch.setattr(scan_fp8, "scan_plan", planner)
-    scan = Mock()
+
+    def simulate_scan(*args, **kwargs) -> None:
+        if kwargs["scan_plan_cache"] is not None:
+            FloodgateScanRunner._planned(
+                kwargs["scan_plan_cache"],
+                args[8],
+                4,
+                4,
+                76,
+                args[7],
+                4,
+                64,
+                prepare_step=kwargs["request_lens"] is not None,
+            )
+
+    scan = Mock(side_effect=simulate_scan)
     monkeypatch.setattr(FloodgateScanRunner, "run", scan)
-    monkeypatch.setattr(VarlenSparseMlaDecodeRunner, "run", Mock())
+    attend = Mock()
+    monkeypatch.setattr(VarlenSparseMlaDecodeRunner, "run", attend)
     rows, heads = 4, 48
     q = torch.empty(rows, heads, 192, device="cpu", dtype=torch.bfloat16)
     out = q.new_empty(rows, heads, 128)
-    iq = q.new_empty(rows, 32, 128, dtype=torch.float8_e4m3fn)
-    iw = q.new_empty(rows, 32, dtype=torch.float16)
-    rescale = Mock(return_value=(iq, iw))
+    iq = q.new_empty(rows + 2, 33, 128, dtype=torch.float8_e4m3fn)[:, :32]
+    iw = q.new_empty(rows + 2, 32, dtype=torch.float32)
+    rescale = Mock(return_value=(iq[2:].contiguous(), iw[2:].half()))
     monkeypatch.setattr(fp8_shift, "rescale_fp8_tokens", rescale)
     table = q.new_zeros((1, 64), dtype=torch.int32)
     manager = SimpleNamespace(
@@ -547,7 +772,7 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
         num_seqs=1,
         num_generations=1,
         num_contexts=0,
-        num_ctx_tokens=0,
+        num_ctx_tokens=2,
         kv_cache_manager=manager,
         kv_lens_cuda=table.new_full((1,), 4096),
         indexer_k_cache_block_offsets=table,
@@ -559,7 +784,7 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cache == {}
 
     def rope(*args: object) -> None:
-        assert planner.call_count == 1 and len(cache) == 1
+        assert not planner.called
 
     mqa = SimpleNamespace(
         indexer=SimpleNamespace(layer_idx=0, index_topk=2048, n_heads=32),
@@ -580,28 +805,51 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
         _locality_domain_k_b_proj_trans_shards=None,
         _bmm_bf16_out=Mock(),
         _absorption_v_up_override=lambda *_: True,
-        aux_stream=None,
-        ln_events=(None, None),
+        pp_mapping=object(),
     )
     intermediates = (iq, None, None, iw, None)
-    for layer in range(2):
+    stack = [SimpleNamespace(**vars(mla), layer_idx=i) for i in range(2)]
+    for member in stack:
+        fg.register_layer(member)
+    for layer, mla in enumerate(stack):
         mqa.indexer.layer_idx = layer
         fg.forward_generation(mla, q, q, q, md, out, indexer_intermediates=intermediates)
         assert scan.call_args.kwargs["scan_plan_cache"] is cache
         assert not scan.call_args.kwargs["pair_rows"]
-        assert rescale.call_count == layer + 1 and not rescale.call_args.kwargs["pdl"]
-        assert rescale.call_args.kwargs["clear"] is scan.call_args.kwargs["states"]
-        assert scan.call_args.args[3] is iq and scan.call_args.args[4] is iw
+        assert scan.call_args.kwargs["inline_rescale"] == inline
+        assert (scan.call_args.kwargs["request_lens"] is not None) == (layer == 0)
+        if inline:
+            rescale.assert_not_called()
+            assert scan.call_args.kwargs["clear_states"] is not None
+            assert scan.call_args.args[3].data_ptr() == iq[2:].data_ptr()
+            assert scan.call_args.args[4].data_ptr() == iw[2:].data_ptr()
+        else:
+            assert rescale.call_count == layer + 1 and rescale.call_args.kwargs["pdl"]
+            assert rescale.call_args.kwargs["clear"] is scan.call_args.kwargs["states"]
+            assert rescale.call_args.args[0].is_contiguous()
+            assert scan.call_args.args[3] is rescale.return_value[0]
+            assert scan.call_args.args[4] is rescale.return_value[1]
+        assert attend.call_args.kwargs["attend_epoch"] == 0
+        active = scan.call_args.kwargs["states"]
+        shared = SimpleNamespace(**vars(mla))
+        shared.mqa = SimpleNamespace(indexer=None, get_local_layer_idx=lambda _: 0)
+        fg.run(shared, md, None, iq.new_empty(rows, heads, 576))
+        assert scan.call_count == layer + 1
+        assert attend.call_args.kwargs["states"] is active
+        assert attend.call_args.kwargs["attend_epoch"] == 1
         # Use the actual runner's key with the exact inputs forwarded to K1.
         FloodgateScanRunner.plan_scan(cache, scan.call_args.args[8], rows, table, 64, rows, rows)
-    assert planner.call_count == 1
+    assert len(cache) == 1 and not planner.called
     md._floodgate_step = None
     assert fg._scan_plan_cache(md) == {} and fg._scan_plan_cache(md) is not cache
     monkeypatch.setenv(fg.SCAN_PLAN_ENV, "0")
     assert fg._scan_plan_cache(md) is None
-    fg.run(mla, md, intermediates, iq.new_empty(rows, heads, 576))
+    single = SimpleNamespace(**vars(mla))
+    del single._floodgate_selector
+    fg.run(single, md, intermediates, iq.new_empty(rows, heads, 576))
+    assert scan.call_args.kwargs["clear_states"] is None
     assert scan.call_args.kwargs["scan_plan_cache"] is None
-    assert rescale.call_count == 3
+    assert rescale.call_count == (0 if inline else 3)
 
 
 def test_opt_in_disabled_by_default(monkeypatch):

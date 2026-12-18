@@ -4825,7 +4825,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
     def _sk_combine(
         self, p, epi, o_state, row_sum, lse_own, n: cutlass.Constexpr
     ) -> pipeline.PipelineState:
-        """Keep four chunks of the neighboring piece in flight while reading TMEM."""
+        """Prefetch the neighboring piece in chunks while reading TMEM."""
         sk = p.sk
         nthr = self.group_threads
         tidx = p.tidx % nthr
@@ -4846,7 +4846,9 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         cols = self.thread_cols
         reps = cols // 32
         order = [(i, j) for i in range(self.iterations_pv_n) for j in range(reps)]
-        depth = 4
+        # Stagger the next load ahead of the TMEM read to keep the unpaired
+        # Stream-K scheduler's row pointer in registers.
+        depth = 4 if self.pair_rows else 5
 
         def chunk(k):
             i, j = order[k]
@@ -5602,8 +5604,11 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                 storage.tmem_holding_buf,
                 is_two_cta=self.use_2cta_instrs,
             )
-        # Stream-K can plan from lengths before the selecting layer publishes its lists.
-        if cutlass.const_expr(self.stream_k and not self.sk_kept):
+        # The first selecting scan can publish causal lengths along with the lists.
+        plan_from_lengths = self.stream_k and not self.sk_kept
+        if cutlass.const_expr(plan_from_lengths):
+            if cutlass.const_expr(self.pdl):
+                cute.arch.griddepcontrol_wait()
             if warp_idx == self.load_tma_k_warp_id:
                 clusters_k = cute.arch.grid_dim()[0] // 2
                 if cutlass.const_expr(self.sk_share_regs):
@@ -5638,7 +5643,8 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                     if first_tile.is_valid_tile:
                         state = make_state(Producer, self.load_q_stage)
                         self._issue_unit_q(first_tile.tile_idx, query, state)
-            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(not plan_from_lengths):
+                cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.sc_pair or self.shared_list_early):
             if warp_idx == self.load_tma_k_warp_id:
                 first_sched = self._attn_scheduler(params, rows)
@@ -6038,7 +6044,10 @@ class VarlenSparseMlaDecodeRunner:
             group_rows = 2 if rows_per_request % 2 == 0 else rows_per_request
         assert rows_per_request % group_rows == 0
         can_pair = group_rows in (2, 4) and h == 64
-        pair_rows = can_pair if pair_rows is None else pair_rows
+        if pair_rows is None:
+            # Direct callers must interpret the same list layout as the scan runner.
+            mode = os.environ.get("TRTLLM_FLOODGATE_PAIR_ROWS", "auto")
+            pair_rows = can_pair and (mode == "1" or (mode == "auto" and t >= 16))
         assert not pair_rows or can_pair
         ta, ha = (t // 2, 2 * h) if pair_rows else (t, h)
         real_topk, topk = topk, plan_keys or topk

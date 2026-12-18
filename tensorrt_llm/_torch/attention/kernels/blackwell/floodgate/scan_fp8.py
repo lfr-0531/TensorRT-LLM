@@ -3,7 +3,8 @@
 """Floodgate sampled FP8 indexer scan on Blackwell.
 
 Each two-CTA cluster scans a contiguous slice of the batch, one 128-key
-tile per CTA per step. Warp 9 stages paged keys, scales, queries and weights.
+tile per CTA per step. Warp 9 stages keys and scales. The scoring warps
+rescale raw Q and W, or warp 9 stages pre-scaled operands via TMA.
 Warp 8 of the leader issues the pair's UMMAs. Groups of four warps score
 successive steps in rotation. Small slices keep FP16 scores in a private
 shared array and publish only the samples needed for cross-CTA gates.
@@ -35,8 +36,16 @@ from cutlass.cute.nvgpu.tcgen05 import OperandMajorMode
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from ..sparse_mla.cp_async import bulk_prefetch_l2, cp_async_4, cp_async_16_zfill
+from ..sparse_mla.cp_async import (
+    bulk_prefetch_l2,
+    cp_async_4,
+    cp_async_16_zfill,
+    map_shared_rank,
+    st_async_v1_f32,
+    st_shared_v4_b32,
+)
 from ..sparse_mla.umma_issue import umma_2cta_f8
+from .fp8_shift import FP16_SAFE_DOT
 from .ptx_math import _asm, add_f16x2, fma_f16x2, max_f16x2, pack_f16x2, unpack_f16x2
 from .scan_plan import PLAN_BLOCK_IDS, PLAN_BLOCKS, PLAN_LIVE_KEYS, PLAN_WORDS, scan_plan
 from .tma_scan_step import tma_scan_step
@@ -73,6 +82,74 @@ def _v4(op: str, args: list, constraints: str, loc, ip) -> list[Int32]:
     ty = llvm.StructType.get_literal([Int32.mlir_type] * 4)
     words = _ptx(op, args, "=r,=r,=r,=r," + constraints, loc, ip, ty)
     return [Int32(llvm.extractvalue(Int32.mlir_type, words, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
+@dsl_user_op
+def _bound_ratio(mag, limit, *, loc=None, ip=None) -> Float32:
+    # Match Triton's div.full.f32 for the FP32 scalar bound.
+    return Float32(
+        _ptx(
+            "div.full.f32 $0, $1, $2;", [mag, Float32(limit)], "=f,f,f", loc, ip, Float32.mlir_type
+        )
+    )
+
+
+@dsl_user_op
+def _head_shift(ratio, *, loc=None, ip=None) -> Float32:
+    """ceil(log2(ratio)), rounded to FP32 before the ceil, for 0 < ratio < 512."""
+    # A positive mantissa rounds back to the integer in log2 for at most
+    # one mantissa step at exponents 4..7 and two at exponent 8.
+    return Float32(
+        _ptx(
+            "{ .reg .s32 e,m,c; .reg .pred up; "
+            "shr.u32 e, $1, 23; sub.s32 e,e,127; "
+            "and.b32 m,$1,0x7fffff; shr.s32 c,e,2; setp.gt.s32 up,m,c; "
+            "selp.s32 c,1,0,up; add.s32 e,e,c; max.s32 e,e,0; cvt.rn.f32.s32 $0,e; }",
+            [ratio],
+            "=f,f",
+            loc,
+            ip,
+            Float32.mlir_type,
+        )
+    )
+
+
+@dsl_user_op
+def _clear_state_vector(addr, *, loc=None, ip=None) -> None:
+    _ptx("st.global.v4.b32 [$0], {0, 0, 0, 0};", [Int64(addr)], "l", loc, ip)
+
+
+@dsl_user_op
+def _unpack_query(word, *, loc=None, ip=None) -> list[Int32]:
+    """Convert four E4M3 values to two packed half pairs."""
+    ty = llvm.StructType.get_literal([Int32.mlir_type] * 2)
+    result = _ptx(
+        "{ .reg .b16 a,b; mov.b32 {a,b}, $2; "
+        "cvt.rn.f16x2.e4m3x2 $0, a; cvt.rn.f16x2.e4m3x2 $1, b; }",
+        [word],
+        "=r,=r,r",
+        loc,
+        ip,
+        ty,
+    )
+    return [
+        Int32(llvm.extractvalue(Int32.mlir_type, result, [i], loc=loc, ip=ip)) for i in range(2)
+    ]
+
+
+@dsl_user_op
+def _pack_query(a, b, scale, *, loc=None, ip=None) -> Int32:
+    """Scale exactly in half precision, rounding subnormals once on conversion to E4M3."""
+    return _i32(
+        "{ .reg .b16 a,b; .reg .b32 x,y; "
+        "mul.rn.f16x2 x, $1, $3; mul.rn.f16x2 y, $2, $3; "
+        "cvt.rn.satfinite.e4m3x2.f16x2 a, x; cvt.rn.satfinite.e4m3x2.f16x2 b, y; "
+        "mov.b32 $0, {a,b}; }",
+        [a, b, scale],
+        "r,r,r",
+        loc,
+        ip,
+    )
 
 
 @dsl_user_op
@@ -279,6 +356,12 @@ class _ScanConfig:
     rows_per_request: int
     scan_qn: int
     pair_rows: bool
+    inline_rescale: bool
+    has_clear_states: bool
+    weight_dtype: torch.dtype
+    vector_q: bool
+    q_lead: int | None
+    w_lead: int | None
     sample_stride: int
     sample_block: int
     sample_z: float
@@ -301,6 +384,8 @@ class _ScanConfig:
     umma_ptx: bool
     scan_evict_first: bool
     scan_evict_min_keys: int
+    prepare_step: bool
+    cache_plan: bool
     scan_plan_given: bool
     scan_plan_regs: bool
     sample_lane_adds: bool
@@ -361,6 +446,7 @@ class _V2Scan:
 
     def __init__(self, config: _ScanConfig) -> None:
         self.cfg = config
+        self.q_max = FP16_SAFE_DOT / (self.index_dim**0.5 * 448.0)
         self.streaming_q1 = (
             config.scan_plan_given
             and config.scan_qn == 1
@@ -538,7 +624,7 @@ class _V2Scan:
         if cutlass.const_expr(self.cfg.scan_plan_regs):
             return self._scan_range_regs(mCtxLens, cluster, clusters)
         row0, off0, p0, p1 = self._scan_range_walk_loads(mCtxLens, cluster, clusters)
-        batch = mCtxLens.shape[0] // self.cfg.scan_qn
+        batch = self._rows(mCtxLens) // self.cfg.scan_qn
         r = cutlass.min(row0 + cute.arch.lane_idx(), batch - 1)
         return row0, off0, p0, p1, self._scan_len(mCtxLens, r)
 
@@ -546,7 +632,7 @@ class _V2Scan:
     def _scan_range_walk_loads(self, mCtxLens: cute.Tensor, cluster, clusters):
         """Locate a small batch slice with one length per lane."""
         lane = cute.arch.lane_idx()
-        batch = mCtxLens.shape[0] // self.cfg.scan_qn
+        batch = self._rows(mCtxLens) // self.cfg.scan_qn
         total = Int32(0)
         for r in cutlass.range(lane, batch, 32, unroll=1):
             n = self._n_steps(self._scan_len(mCtxLens, r))
@@ -589,7 +675,7 @@ class _V2Scan:
     def _scan_range_regs(self, mCtxLens: cute.Tensor, cluster, clusters):
         """Cache the first 256 row lengths across the warp, then walk any remaining rows."""
         lane = cute.arch.lane_idx()
-        batch = mCtxLens.shape[0] // self.cfg.scan_qn
+        batch = self._rows(mCtxLens) // self.cfg.scan_qn
         nreg = self.SCAN_RANGE_REGS
         span = 32 * nreg
         lens = [
@@ -739,9 +825,58 @@ class _V2Scan:
         return srow // (self.cfg.rows_per_request // self.cfg.scan_qn)
 
     @cute.jit
+    def _rows(self, lens: cute.Tensor) -> Int32:
+        return lens.shape[0] * (self.cfg.rows_per_request if self.cfg.prepare_step else 1)
+
+    @cute.jit
+    def _row_len(self, lens: cute.Tensor, row: Int32) -> Int32:
+        if cutlass.const_expr(self.cfg.prepare_step):
+            n = self.cfg.rows_per_request
+            return lens[row // n] - (n - 1) + row % n
+        return lens[row]
+
+    @cute.jit
+    def _publish_step(
+        self, scan: SimpleNamespace, plan: Optional[cute.Tensor], rows: cute.Tensor
+    ) -> None:
+        """The first selector publishes causal lengths and the reusable plan for this step."""
+        lane = cute.arch.lane_idx()
+        cluster = scan.cluster
+        if cutlass.const_expr(self.cfg.rows_per_request > 1):
+            first = 32 * (2 * cluster + scan.cta) + lane
+            for row in cutlass.range(first, scan.batch, 64 * scan.clusters, unroll=1):
+                rows[row] = self._row_len(scan.mCtxLens, row)
+        if cutlass.const_expr(self.cfg.cache_plan):
+            if scan.cta == 0:
+                if lane == 0:
+                    plan[cluster, 0] = scan.row0
+                    plan[cluster, 1] = scan.off0
+                    plan[cluster, 2] = scan.p0
+                    plan[cluster, 3] = scan.p1
+                plan[cluster, 4 + lane] = scan.lens0
+                live = Int32(0)
+                for r in cutlass.range(lane, scan.srows, 32, unroll=1):
+                    live += self._scan_len(scan.mCtxLens, r)
+                for i in cutlass.range_constexpr(5):
+                    live += cute.arch.shuffle_sync_bfly(live, offset=1 << i)
+                if lane == 0:
+                    plan[cluster, PLAN_LIVE_KEYS] = live
+            # Match the precomputed plan, including padding beyond a short first item.
+            r = cutlass.min(scan.row0, scan.srows - 1)
+            length = cute.arch.shuffle_sync(scan.lens0, 0)
+            last = cutlass.max((length - 1) // self.cfg.page_size, 0)
+            ppt = self.idx_pages_per_tile
+            for j in cutlass.range_constexpr(0, PLAN_BLOCKS, 32):
+                i = j + lane
+                page = (2 * (scan.off0 + i // ppt) + scan.cta) * ppt + i % ppt
+                plan[cluster, PLAN_BLOCK_IDS + scan.cta * PLAN_BLOCKS + i] = scan.mIdxBT[
+                    self._scan_request(r), cutlass.min(page, last)
+                ]
+
+    @cute.jit
     def _scan_len(self, mCtxLens: cute.Tensor, srow) -> Int32:
         """Keys scan row ``srow`` scans: those of its last (longest) query row."""
-        return mCtxLens[srow * self.cfg.scan_qn + self.cfg.scan_qn - 1]
+        return self._row_len(mCtxLens, (srow + 1) * self.cfg.scan_qn - 1)
 
     @cute.jit
     def _scan_len_value(self, reg, mCtxLens: cute.Tensor, row0, srow):
@@ -782,28 +917,30 @@ class _V2Scan:
         sIS_tma = cute.make_tensor(scan.sIS.iterator, s_view)
         gIS = cute.local_tile(scan.mIdxS, (self.cfg.page_size,), coord=(None, None))
         (tISs, tISg) = cpasync.tma_partition(scan.tma_atom_is, 0, cute.make_layout(1), sIS_tma, gIS)
-        gIQ = cute.local_tile(
-            scan.mIdxQ, cute.slice_(self.scan_mma_tiler, (0, None, None)), (None, None, None)
-        )
-        tCgB = scan.tiled_mma.get_slice(scan.cta).partition_B(gIQ)
-        (tIQs, tIQg) = cpasync.tma_partition(
-            scan.tma_atom_iq,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(scan.sIQ, 0, 3),
-            cute.group_modes(tCgB, 0, 3),
-        )
-        tIQg = tIQg[None, 0, None, None]
+        if cutlass.const_expr(not self.cfg.inline_rescale):
+            gIQ = cute.local_tile(
+                scan.mIdxQ, cute.slice_(self.scan_mma_tiler, (0, None, None)), (None, None, None)
+            )
+            tCgB = scan.tiled_mma.get_slice(scan.cta).partition_B(gIQ)
+            (tIQs, tIQg) = cpasync.tma_partition(
+                scan.tma_atom_iq,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(scan.sIQ, 0, 3),
+                cute.group_modes(tCgB, 0, 3),
+            )
+            tIQg = tIQg[None, 0, None, None]
         if cutlass.const_expr(self.cfg.scan_evict_first):
             scan = SimpleNamespace(**vars(scan), l2_policy=self._scan_l2_policy(scan))
-        gIW = cute.local_tile(scan.mIdxW, (self.scan_n,), coord=(None, None))
-        (tIWs, tIWg) = cpasync.tma_partition(
-            scan.tma_atom_iw,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(scan.sIW, 0, 1),
-            cute.group_modes(gIW, 0, 1),
-        )
+        if cutlass.const_expr(not self.cfg.inline_rescale):
+            gIW = cute.local_tile(scan.mIdxW, (self.scan_n,), coord=(None, None))
+            (tIWs, tIWg) = cpasync.tma_partition(
+                scan.tma_atom_iw,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(scan.sIW, 0, 1),
+                cute.group_modes(gIW, 0, 1),
+            )
         lane = cute.arch.lane_idx()
         sItem = scan.sItem
         lens_reg = scan.lens0
@@ -841,27 +978,47 @@ class _V2Scan:
             n_blk = blk_reg
             n_blk2 = blk_reg2
             have_next = cur_pos < p1
-            if count > 0:
+            publish = count > 0
+            item_count = count
+            if cutlass.const_expr(self.cfg.inline_rescale):
+                # The operand producer publishes one item per distinct row. The loader
+                # still fetches page IDs in bounded chunks within that item.
+                publish = publish and (begin == 0 or (row == row0 and begin == scan.off0))
+                item_count = cutlass.min(self._n_steps(length) - begin, p1 - (cur_pos - count))
+            if publish:
                 cute.arch.mbarrier_wait(scan.w_empty + islot.index, islot.phase)
                 cute.arch.mbarrier_wait(scan.q_empty + islot.index, islot.phase)
                 if lane == 0:
                     sItem[0, islot.index] = row
                     sItem[1, islot.index] = begin
-                    sItem[2, islot.index] = count
+                    sItem[2, islot.index] = item_count
                     sItem[3, islot.index] = length
                     sItem[4, islot.index] = Int32(self.ITEM_MAIN)
                 cute.arch.sync_warp()
                 q_bar = scan.q_full + islot.index
                 w_bar = scan.w_full + islot.index
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(q_bar, self.scan_q_bytes, scan.leader)
-                    cute.arch.mbarrier_arrive_and_expect_tx(w_bar, self.scan_w_bytes)
-                cute.copy(
-                    scan.tma_atom_iq, tIQg[None, 0, row], tIQs[None, islot.index], tma_bar_ptr=q_bar
-                )
-                cute.copy(
-                    scan.tma_atom_iw, tIWg[None, 0, row], tIWs[None, islot.index], tma_bar_ptr=w_bar
-                )
+                if cutlass.const_expr(self.cfg.inline_rescale):
+                    # Publish only the item descriptor. The scoring warps publish Q.
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(w_bar)
+                else:
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            q_bar, self.scan_q_bytes, scan.leader
+                        )
+                        cute.arch.mbarrier_arrive_and_expect_tx(w_bar, self.scan_w_bytes)
+                    cute.copy(
+                        scan.tma_atom_iq,
+                        tIQg[None, 0, row],
+                        tIQs[None, islot.index],
+                        tma_bar_ptr=q_bar,
+                    )
+                    cute.copy(
+                        scan.tma_atom_iw,
+                        tIWg[None, 0, row],
+                        tIWs[None, islot.index],
+                        tma_bar_ptr=w_bar,
+                    )
                 islot.advance()
             if have_next:
                 (n_row, n_begin, n_count, n_length, cur_row, cur_off, cur_pos) = self._scan_next(
@@ -908,7 +1065,7 @@ class _V2Scan:
                 requests = scan.batch // self.cfg.rows_per_request
                 total = Int32(0)
                 for r in cutlass.range(lane, requests, 32, unroll=1):
-                    total += scan.mCtxLens[(r + 1) * self.cfg.rows_per_request - 1]
+                    total += self._row_len(scan.mCtxLens, (r + 1) * self.cfg.rows_per_request - 1)
                 for d in cutlass.range_constexpr(5):
                     total = total + cute.arch.shuffle_sync_bfly(total, offset=1 << d)
             if total < Int32(self.cfg.scan_evict_min_keys):
@@ -997,7 +1154,7 @@ class _V2Scan:
         row = (slot * scan.batch + clusters - 1) // (2 * clusters)
         mine, rank, steps, length = Int32(-1), Int32(0), Int32(0), Int32(0)
         if (2 * row + 1) * clusters < (slot + 1) * scan.batch:
-            length = scan.mCtxLens[row]
+            length = self._row_len(scan.mCtxLens, row)
             rank = self._gate_rank(length)
             if rank > 0:
                 mine = row
@@ -1011,7 +1168,7 @@ class _V2Scan:
         k = Int32(0)
         r = scan.cluster
         while r < scan.batch:
-            length = scan.mCtxLens[r]
+            length = self._row_len(scan.mCtxLens, r)
             # Prepare the ranks and release thresholds while scoring is still in flight.
             rank = self._gate_rank(length)
             if rank > 0:
@@ -1196,6 +1353,175 @@ class _V2Scan:
             )
 
     @cute.jit
+    def _load_head(self, scan: SimpleNamespace, row: Int32, t: Int32) -> list[Int32]:
+        """Load 16 consecutive channels per lane from a strided FP8 query."""
+        heads = self.cfg.index_heads
+        h = t // 8
+        col = scan.cta * (self.scan_n // 2) + h
+        token = row * self.cfg.scan_qn + col // heads
+        lane = t % 8
+        iq = scan.mIdxQ
+        if cutlass.const_expr(self.cfg.vector_q):
+            offset = token * iq.stride[0] + (col % heads) * iq.stride[1] + lane * 16
+            return ldg_cg_v4((iq.iterator + offset).toint())
+        words = []
+        for i in cutlass.range_constexpr(4):
+            word = Int32(0)
+            for j in cutlass.range_constexpr(4):
+                byte = iq[token, col % heads, lane * 16 + i * 4 + j]
+                word = word | (Int32(byte) << (8 * j))
+            words.append(word)
+        return words
+
+    @cute.jit
+    def _rescale_head(self, scan: SimpleNamespace, t: Int32, slot: Int32, raw: list[Int32]) -> None:
+        """Eight lanes own a head. Preserve the FP32 reduction tree of rescale_fp8_tokens."""
+        h = t // 8
+        col = scan.cta * (self.scan_n // 2) + h
+        lane = t % 8
+        pairs = []
+        norm = Float32(0.0)
+        for i in cutlass.range_constexpr(4):
+            half = _unpack_query(raw[i])
+            for j in cutlass.range_constexpr(2):
+                pairs.append(half[j])
+                a, b = unpack_f16x2(half[j])
+                norm = norm + Float32(a) * Float32(a)
+                norm = norm + Float32(b) * Float32(b)
+        for i in cutlass.range_constexpr(3):
+            norm = norm + cute.arch.shuffle_sync_bfly(norm, offset=4 >> i)
+        mag = cute.arch.fmax(cute.math.sqrt(norm, fastmath=True), Float32(1e-30))
+        shift = _head_shift(_bound_ratio(mag, self.q_max))
+        scale = Float16(cute.math.exp2(-shift, fastmath=True))
+        scale2 = pack_f16x2(scale, scale)
+        if lane == 0:
+            # Both CTAs need all shifts, including the heads owned by their peer.
+            inverse = cute.math.exp2(shift, fastmath=True)
+            head_scales = scan.head_scales
+            head_scales[col, slot] = inverse
+            peer = 1 - scan.cta
+            st_async_v1_f32(
+                map_shared_rank(
+                    (scan.head_scales.iterator + slot * self.scan_n + col).toint(), peer
+                ),
+                inverse,
+                map_shared_rank((scan.scales_ready + slot).toint(), peer),
+            )
+        words = [_pack_query(pairs[2 * i], pairs[2 * i + 1], scale2) for i in range(4)]
+        # SW128 permutes 16-byte sectors by the low three bits of the local head.
+        dst = (
+            Int32(scan.sIQ.iterator.toint())
+            + slot * self.scan_q_bytes
+            + h * 128
+            + (lane ^ (h & 7)) * 16
+        )
+        st_shared_v4_b32(dst, words[0], words[1], words[2], words[3])
+
+    @cute.jit
+    def _normalize_weights(
+        self, scan: SimpleNamespace, t: Int32, slot: Int32, raw: list[Float32]
+    ) -> None:
+        """Fold heads 16 apart first, then the four heads per warp and four warps."""
+        heads = self.cfg.index_heads
+        width = min(heads, 16)
+        base = (t // width % self.cfg.scan_qn) * heads + t % width
+        weights = [raw[i] * scan.head_scales[base + i * width, slot] for i in range(heads // width)]
+        if cutlass.const_expr(len(weights) == 4):
+            total = (cute.math.abs(weights[0]) + cute.math.abs(weights[2])) + (
+                cute.math.abs(weights[1]) + cute.math.abs(weights[3])
+            )
+        else:
+            total = cute.math.abs(weights[0])
+            for i in cutlass.range_constexpr(1, len(weights)):
+                total += cute.math.abs(weights[i])
+        for delta in cutlass.range_constexpr(4):
+            if cutlass.const_expr((2, 1, 8, 4)[delta] < width):
+                total += cute.arch.shuffle_sync_bfly(total, offset=(2, 1, 8, 4)[delta])
+        unit = cute.math.exp2(
+            -cute.math.ceil(cute.math.log2(cute.arch.fmax(total, Float32(1e-30)))), fastmath=True
+        )
+        if t < self.cfg.scan_qn * width:
+            for i in cutlass.range_constexpr(len(weights)):
+                sIW = scan.sIW
+                sIW[base + i * width, slot] = Float16(weights[i] * unit)
+
+    @cute.jit
+    def _rescale_row(
+        self, scan: SimpleNamespace, row: Int32, slot: Int32, phase: Int32, first: cutlass.Constexpr
+    ) -> None:
+        """Publish both SW128 halves to the leader while the loader fetches K."""
+        nthr = min(256, self.scan_n * 4) if first else 64
+        bar = 10 if first else 11
+        t = cute.arch.thread_idx()[0] - (0 if first else 320)
+        if t == 0:
+            cute.arch.mbarrier_arrive_and_expect_tx(scan.scales_ready + slot, self.scan_n * 2)
+        heads = self.cfg.index_heads
+        width = min(16, heads)
+        writers = self.cfg.scan_qn * width
+        # Only the lanes normalizing the row issue global weight loads.
+        weights = cute.make_rmem_tensor((writers + nthr - 1) // nthr * (heads // width), Float32)
+        for j in cutlass.range_constexpr(0, writers, nthr):
+            if t + j < writers:
+                token = row * self.cfg.scan_qn + (t + j) // width
+                for k in cutlass.range_constexpr(heads // width):
+                    weights[j // nthr * (heads // width) + k] = Float32(
+                        scan.mIdxW[token, t % width + k * width]
+                    )
+        nvec = self.scan_n * 4
+        # Keep several independent vector reads in flight, particularly on the two tail warps.
+        batch = min(8 if self.cfg.vector_q else 1, nvec // nthr)
+        if cutlass.const_expr(batch > 0 and nvec % (batch * nthr) == 0):
+            for start in cutlass.range(0, nvec, batch * nthr, unroll=1):
+                v = [self._load_head(scan, row, t + start + j * nthr) for j in range(batch)]
+                for j in cutlass.range_constexpr(batch):
+                    self._rescale_head(scan, t + start + j * nthr, slot, v[j])
+        else:
+            for i in cutlass.range(t, nvec, nthr, unroll=1):
+                raw = self._load_head(scan, row, i)
+                cute.arch.sync_warp()
+                self._rescale_head(scan, i, slot, raw)
+        # Each writer must cross the generic-to-async proxy boundary before the
+        # CTA delegates its q_full arrival. The leader waits for both arrivals.
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.barrier(barrier_id=bar, number_of_threads=nthr)
+        if t == 0:
+            cute.arch.mbarrier_arrive(scan.q_full + slot, scan.leader)
+        if t < (writers + 31) // 32 * 32:
+            cute.arch.mbarrier_wait(scan.scales_ready + slot, phase)
+            for i in cutlass.range_constexpr(0, writers, nthr):
+                base = i // nthr * (heads // width)
+                raw_w = [weights[base + j] for j in range(heads // width)]
+                self._normalize_weights(scan, t + i, slot, raw_w)
+        cute.arch.barrier(barrier_id=bar, number_of_threads=nthr)
+        if t == 0:
+            cute.arch.mbarrier_arrive(scan.weights_ready + slot)
+
+    @cute.jit
+    def _rescale_tail(self, scan: SimpleNamespace) -> None:
+        """Descriptor and allocator warps prepare subsequent rows ahead of scoring."""
+        item = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.scan_item_slots
+        )
+        item.advance()
+        row = scan.row0
+        pos = scan.p0
+        if pos < scan.p1:
+            pos += self._n_steps(cute.arch.shuffle_sync(scan.lens0, 0)) - scan.off0
+        while pos < scan.p1:
+            row += 1
+            length = self._scan_len_value(scan.lens0, scan.mCtxLens, scan.row0, row)
+            if length > 0:
+                # The first row uses different warps. Finish reading its head scales
+                # before sending slot 2, which lets the peer wrap back to slot 0.
+                if item.index == self.scan_item_slots - 1:
+                    cute.arch.mbarrier_wait(scan.weights_ready, item.phase ^ 1)
+                cute.arch.mbarrier_wait(scan.w_empty + item.index, item.phase)
+                cute.arch.mbarrier_wait(scan.q_empty + item.index, item.phase)
+                self._rescale_row(scan, row, item.index, item.phase ^ 1, False)
+                item.advance()
+                pos += self._n_steps(length)
+
+    @cute.jit
     def scan_score(self, scan: SimpleNamespace, group: Int32):
         """All scoring warps consume every slot, even when their group owns no steps."""
         sItem = scan.sItem
@@ -1303,6 +1629,8 @@ class _V2Scan:
                     begin = sItem[1, islot.index]
                     count = sItem[2, islot.index]
                     length = sItem[3, islot.index]
+                    if cutlass.const_expr(self.cfg.inline_rescale):
+                        cute.arch.mbarrier_wait(scan.weights_ready + islot.index, islot.phase)
                     if cutlass.const_expr(self.cfg.scan_qn == 1):
                         for i in cutlass.range_constexpr(self.cfg.index_heads // 2):
                             rW[i] = sIW2[i, islot.index]
@@ -2004,7 +2332,7 @@ class _V2Scan:
         srow = row_first + lane
         length = Int32(0)
         if srow < scan.srows:
-            length = scan.mCtxLens[srow]
+            length = self._row_len(scan.mCtxLens, srow)
         off = Int32(0)
         if lane == 0:
             off = off_first
@@ -2596,7 +2924,7 @@ class _V2Scan:
                     length = self._scan_len(scan.mCtxLens, srow)
                 scan_length = length
             else:
-                length = scan.mCtxLens[r + nw - 1]
+                length = self._row_len(scan.mCtxLens, r + nw - 1)
                 scan_length = self._scan_len(scan.mCtxLens, srow)
         off = Int32(0)
         if lane == 0:
@@ -2853,10 +3181,6 @@ class _V2Scan:
             for b in range(self.ROPE_PREP if self.cfg.rope_qkv else 0)
         ]
 
-
-
-
-
     @cute.jit
     def _rope_work(self, scan: SimpleNamespace, rope: SimpleNamespace, k: Int32, prep):
         """After the dependency wait, rotate and quantize Q/K and append the latent KV rows."""
@@ -2910,9 +3234,11 @@ class _V2Scan:
         idx_bt: cute.Tensor,
         mla_bt: cute.Tensor,
         ctx_lens: cute.Tensor,
+        request_lens: Optional[cute.Tensor],
         plan: Optional[cute.Tensor],
         lists: cute.Tensor,
         states: cute.Tensor,
+        clear_states: Optional[cute.Tensor],
         scores: cute.Tensor,
         mla_block_scale: Int32,
         mla_block_offset: Int32,
@@ -2987,24 +3313,28 @@ class _V2Scan:
         (tma_atom_is, tma_tensor_is) = cpasync.make_tiled_tma_atom(
             g2s, idx_scales, cute.make_layout((self.cfg.page_size,)), (self.cfg.page_size,)
         )
-        idx_q8 = cute.recast_tensor(idx_q, fp8)
-        scan_b_op = sm100_utils.cluster_shape_to_tma_atom_B(
-            self.cluster_shape_mnk, scan_tiled_mma.thr_id
-        )
-        (tma_atom_iq, tma_tensor_iq) = cute.nvgpu.make_tiled_tma_atom_B(
-            scan_b_op,
-            idx_q8,
-            cute.slice_(scan_b_layout, (None, None, None, 0)),
-            self.scan_mma_tiler,
-            scan_tiled_mma,
-            scan_cluster_vmnk.shape,
-        )
         scan_w_layout = cute.make_layout(
             (self.scan_n, self.scan_item_slots), stride=(1, self.scan_w_slot)
         )
-        (tma_atom_iw, tma_tensor_iw) = cpasync.make_tiled_tma_atom(
-            g2s, idx_w, cute.select(scan_w_layout, mode=[0]), (self.scan_n,)
-        )
+        if cutlass.const_expr(self.cfg.inline_rescale):
+            tma_atom_iq, tma_tensor_iq = None, idx_q
+            tma_atom_iw, tma_tensor_iw = None, idx_w
+        else:
+            idx_q8 = cute.recast_tensor(idx_q, fp8)
+            scan_b_op = sm100_utils.cluster_shape_to_tma_atom_B(
+                self.cluster_shape_mnk, scan_tiled_mma.thr_id
+            )
+            (tma_atom_iq, tma_tensor_iq) = cute.nvgpu.make_tiled_tma_atom_B(
+                scan_b_op,
+                idx_q8,
+                cute.slice_(scan_b_layout, (None, None, None, 0)),
+                self.scan_mma_tiler,
+                scan_tiled_mma,
+                scan_cluster_vmnk.shape,
+            )
+            (tma_atom_iw, tma_tensor_iw) = cpasync.make_tiled_tma_atom(
+                g2s, idx_w, cute.select(scan_w_layout, mode=[0]), (self.scan_n,)
+            )
         assert cute.cosize(scan_a_layout) == self.cfg.scan_ring_stages * self.scan_tile_bytes
         assert cute.cosize(scan_b_layout) == self.scan_item_slots * self.scan_q_bytes
 
@@ -3017,6 +3347,15 @@ class _V2Scan:
             ]
             weights: cute.struct.Align[
                 cute.struct.MemRange[Float16, self.scan_w_slot * self.scan_item_slots], 128
+            ]
+            head_scales: cute.struct.MemRange[
+                Float32, self.scan_item_slots * self.scan_n if self.cfg.inline_rescale else 0
+            ]
+            weights_ready: cute.struct.MemRange[
+                Int64, self.scan_item_slots if self.cfg.inline_rescale else 0
+            ]
+            scales_ready: cute.struct.MemRange[
+                Int64, self.scan_item_slots if self.cfg.inline_rescale else 0
             ]
             ring_full: cute.struct.MemRange[Int64, self.cfg.scan_ring_stages]
             ring_empty: cute.struct.MemRange[Int64, self.cfg.scan_ring_stages]
@@ -3072,10 +3411,12 @@ class _V2Scan:
             mla_bt,
             mla_block_scale,
             mla_block_offset,
-            ctx_lens,
+            request_lens if self.cfg.prepare_step else ctx_lens,
+            ctx_lens if self.cfg.prepare_step else None,
             plan,
             lists,
             states,
+            clear_states,
             scores,
             idx_kv.iterator.toint(),
             Int64(idx_block_stride),
@@ -3109,9 +3450,9 @@ class _V2Scan:
         mIdxK: cute.Tensor,
         tma_atom_is: cute.CopyAtom,
         mIdxS: cute.Tensor,
-        tma_atom_iq: cute.CopyAtom,
+        tma_atom_iq: Optional[cute.CopyAtom],
         mIdxQ: cute.Tensor,
-        tma_atom_iw: cute.CopyAtom,
+        tma_atom_iw: Optional[cute.CopyAtom],
         mIdxW: cute.Tensor,
         scan_a_layout: cute.ComposedLayout,
         scan_b_layout: cute.ComposedLayout,
@@ -3122,9 +3463,11 @@ class _V2Scan:
         mla_block_scale: Int32,
         mla_block_offset: Int32,
         mCtxLens: cute.Tensor,
+        mRowLens: Optional[cute.Tensor],
         mScanPlan: Optional[cute.Tensor],
         mLists: cute.Tensor,
         mStates: cute.Tensor,
+        mClearStates: Optional[cute.Tensor],
         mScores: cute.Tensor,
         idx_base: Int64,
         idx_block_bytes: Int64,
@@ -3159,12 +3502,17 @@ class _V2Scan:
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar_ptr,
         )
         if warp_idx == self.descriptor_warp_id:
-            cpasync.prefetch_descriptor(tma_atom_iq)
-            cpasync.prefetch_descriptor(tma_atom_iw)
+            if cutlass.const_expr(not self.cfg.inline_rescale):
+                cpasync.prefetch_descriptor(tma_atom_iq)
+                cpasync.prefetch_descriptor(tma_atom_iw)
             cpasync.prefetch_descriptor(tma_atom_ik)
             cpasync.prefetch_descriptor(tma_atom_is)
         if warp_idx == self.scan_mma_warp_id:
             with cute.arch.elect_one():
+                if cutlass.const_expr(self.cfg.inline_rescale):
+                    for i in cutlass.range_constexpr(self.scan_item_slots):
+                        cute.arch.mbarrier_init(storage.scales_ready.data_ptr() + i, 1)
+                        cute.arch.mbarrier_init(storage.weights_ready.data_ptr() + i, 1)
                 for i in cutlass.range_constexpr(self.cfg.scan_ring_stages):
                     cute.arch.mbarrier_init(storage.ring_full.data_ptr() + i, 2)
                     cute.arch.mbarrier_init(storage.ring_empty.data_ptr() + i, 1)
@@ -3248,6 +3596,13 @@ class _V2Scan:
             sIQ=storage.queries.get_tensor(scan_b_layout.outer, swizzle=scan_b_layout.inner),
             sIS=storage.scales.get_tensor(cute.make_layout((self.scan_tile, self.scan_sc_stages))),
             sIW=storage.weights.get_tensor(scan_w_layout),
+            head_scales=storage.head_scales.get_tensor(
+                cute.make_layout((self.scan_n, self.scan_item_slots), stride=(1, self.scan_n))
+            )
+            if self.cfg.inline_rescale
+            else None,
+            scales_ready=storage.scales_ready.data_ptr(),
+            weights_ready=storage.weights_ready.data_ptr(),
             sItem=storage.items.get_tensor(
                 cute.make_layout((self.item_words, self.scan_item_slots))
             ),
@@ -3279,8 +3634,8 @@ class _V2Scan:
             mCtxLens=mCtxLens,
             lists_base=mLists.iterator.toint(),
             states_base=mStates.iterator.toint(),
-            batch=mCtxLens.shape[0],
-            srows=mCtxLens.shape[0] // self.cfg.scan_qn,
+            batch=self._rows(mCtxLens),
+            srows=self._rows(mCtxLens) // self.cfg.scan_qn,
             cta=cta,
             leader=Int32(0),
             pair_mask=cutlass.Int16(3),
@@ -3332,7 +3687,7 @@ class _V2Scan:
                     kvl=rope_kvl,
                     q=q_base,
                     kv=kv_base,
-                    tokens=mCtxLens.shape[0],
+                    tokens=self._rows(mCtxLens),
                     tok0=Int32(0),
                     base=bidx * threads,
                     stride=cute.arch.grid_dim()[0] * threads,
@@ -3349,6 +3704,23 @@ class _V2Scan:
             if warp_idx != self.scan_load_warp_id:
                 cute.arch.griddepcontrol_wait()
 
+        if cutlass.const_expr(self.cfg.prepare_step):
+            if warp_idx == self.descriptor_warp_id:
+                self._publish_step(scan, mScanPlan, mRowLens)
+        if cutlass.const_expr(self.cfg.has_clear_states):
+            # Only these warps have already waited for the previous grid under PDL.
+            if group < self.cfg.scan_groups:
+                threads = 128 * self.cfg.scan_groups
+                first = bidx * threads + group * 128 + tidx % 128
+                for vec in cutlass.range(
+                    first, scan.batch * (STATE_WORDS // 4), 2 * clusters * threads, unroll=1
+                ):
+                    _clear_state_vector((mClearStates.iterator + vec * 4).toint())
+        if cutlass.const_expr(self.cfg.inline_rescale):
+            if warp_idx < min(8, self.scan_n // 8) and scan.p0 < scan.p1:
+                self._rescale_row(scan, scan.row0, Int32(0), Int32(0), True)
+            if warp_idx == self.descriptor_warp_id or warp_idx == self.tmem_warp_id:
+                self._rescale_tail(scan)
         if warp_idx == self.scan_load_warp_id:
             self.scan_load(scan)
         if warp_idx == self.scan_mma_warp_id:
@@ -3426,6 +3798,7 @@ class FloodgateScanRunner:
         idx_block_table: torch.Tensor,
         rows_per_request: int,
         page: int,
+        prepare_step: bool = False,
     ) -> torch.Tensor:
         """Reuse the first selecting layer's device plan for this step."""
         key = (
@@ -3439,9 +3812,12 @@ class FloodgateScanRunner:
             page,
         )
         if key not in cache:
-            cache[key] = scan_plan(
-                ctx_lens[:t], scan_qn, clusters, idx_block_table, rows_per_request, page
-            )
+            if prepare_step:
+                cache[key] = ctx_lens.new_empty((clusters, PLAN_WORDS))
+            else:
+                cache[key] = scan_plan(
+                    ctx_lens[:t], scan_qn, clusters, idx_block_table, rows_per_request, page
+                )
         return cache[key]
 
     @classmethod
@@ -3491,11 +3867,12 @@ class FloodgateScanRunner:
 
     @classmethod
     def default_pair_rows(
-        cls, h: int, rows_per_request: int, scan_rows: int, sample_stride: int
+        cls, h: int, rows_per_request: int, scan_rows: int, sample_stride: int, rows: int
     ) -> bool:
-        """Two 64-head queries fill one attention tile and can share a union list."""
+        """Prefer private lists below 16 rows to avoid reading both queries' KV union."""
         scan_qn = cls.scan_query_rows(rows_per_request, scan_rows, sample_stride)
-        return scan_qn in (2, 4) and h == 64
+        mode = _choice("TRTLLM_FLOODGATE_PAIR_ROWS", "auto", ("auto", "0", "1"))
+        return scan_qn in (2, 4) and h == 64 and (mode == "1" or (mode == "auto" and rows >= 16))
 
     @classmethod
     def scores_buffer(
@@ -3553,6 +3930,9 @@ class FloodgateScanRunner:
         scan_rows: int = 0,
         scan_plan_cache: dict | None = None,
         states_cleared: bool = False,
+        inline_rescale: bool = False,
+        clear_states: torch.Tensor | None = None,
+        request_lens: torch.Tensor | None = None,
         sample_z: float = 0.0,
         pair_rows: bool | None = None,
         umma_ptx: bool | None = None,
@@ -3577,6 +3957,12 @@ class FloodgateScanRunner:
         [blocks, page, 1, 132] and INT32 causal lengths [T]. Both INT32 block
         tables are indexed by request. With pair_rows the even row owns a
         double-capacity union with membership in bits 29 and 30.
+
+        With inline_rescale, pass raw E4M3 queries and FP32, FP16 or BF16 weights.
+        clear_states is a different contiguous INT32 [T, 288] buffer retired by
+        the previous selection. The active states must still start at zero.
+        On the first layer, request_lens [requests] supplies the last causal
+        length per request. K1 fills ctx_lens [T] and the optional plan in place.
 
         Optional RoPE writes FP8 q [T, heads, 576] and kv_pool [pool_rows, 576].
         Attention-only arguments are accepted for caller compatibility.
@@ -3613,7 +3999,7 @@ class FloodgateScanRunner:
         assert idx_block_table.shape[0] * rows_per_request >= t
         scan_qn = cls.scan_query_rows(rows_per_request, scan_rows, sample_stride)
         if pair_rows is None:
-            pair_rows = cls.default_pair_rows(h, rows_per_request, scan_rows, sample_stride)
+            pair_rows = cls.default_pair_rows(h, rows_per_request, scan_rows, sample_stride, t)
         if pair_rows:
             assert scan_qn in (2, 4) and h == 64, (
                 "row pairs need two or four rows scanned together, of 64 heads"
@@ -3736,6 +4122,28 @@ class FloodgateScanRunner:
         elif t == 1:
             retire_default = "early_publish" if idx_heads == 32 else "default"
 
+        if inline_rescale:
+            assert idx_q.dtype == torch.float8_e4m3fn and idx_q.shape == (t, idx_heads, 128)
+            assert idx_q.device == idx_w.device == q.device
+            assert idx_w.dtype in (torch.float16, torch.float32, torch.bfloat16)
+            assert idx_w.shape == (t, idx_heads)
+        if clear_states is not None:
+            assert clear_states.dtype == torch.int32 and clear_states.device == q.device
+            assert clear_states.shape == (t, STATE_WORDS) and clear_states.is_contiguous()
+            assert clear_states.data_ptr() % 16 == 0
+            if states is not None:
+                assert abs(clear_states.data_ptr() - states.data_ptr()) >= clear_states.nbytes
+        prepare_step = request_lens is not None
+        if request_lens is not None:
+            assert request_lens.shape == (t // rows_per_request,)
+            assert request_lens.dtype == ctx_lens.dtype == torch.int32
+            assert request_lens.is_contiguous() and ctx_lens.is_contiguous()
+            assert ctx_lens.shape == (t,)
+            assert rows_per_request > 1 or ctx_lens.data_ptr() == request_lens.data_ptr()
+
+        def leading_dim(tensor: torch.Tensor) -> int | None:
+            return next((i for i in reversed(range(tensor.ndim)) if tensor.stride(i) == 1), None)
+
         config = _ScanConfig(
             max_active_clusters=clusters,
             k_cap=k_cap,
@@ -3745,6 +4153,14 @@ class FloodgateScanRunner:
             rows_per_request=rows_per_request,
             scan_qn=scan_qn,
             pair_rows=pair_rows,
+            inline_rescale=inline_rescale,
+            has_clear_states=clear_states is not None,
+            weight_dtype=idx_w.dtype if inline_rescale else torch.float16,
+            vector_q=inline_rescale
+            and idx_q.stride(2) == 1
+            and (idx_q.data_ptr() | idx_q.stride(0) | idx_q.stride(1)) % 16 == 0,
+            q_lead=leading_dim(idx_q) if inline_rescale else 1,
+            w_lead=leading_dim(idx_w) if inline_rescale else 0,
             sample_stride=sample_stride,
             sample_block=sample_block,
             sample_z=sample_z,
@@ -3762,7 +4178,10 @@ class FloodgateScanRunner:
             and scan_cols == 256,
             logical_q4=logical_q4,
             # Only long Q4 scans amortize the intermediate TMEM wait.
-            stagger_q4=logical_q4 and streaming,
+            stagger_q4=logical_q4
+            and streaming
+            and not prepare_step
+            and scan_plan_cache is not None,
             locality_gates=unpaired_q4
             and not list_gates
             and 0 < t <= 2 * clusters
@@ -3783,8 +4202,12 @@ class FloodgateScanRunner:
             umma_ptx=umma_ptx,
             scan_evict_first=scan_evict_first,
             scan_evict_min_keys=SCAN_EVICT_FIRST_MIN_KEYS if mode == "auto" and streaming else 0,
-            scan_plan_given=scan_plan_cache is not None,
-            scan_plan_regs=scan_plan_cache is None and t // scan_qn >= _V2Scan.SCAN_PLAN_REGS_FROM,
+            prepare_step=prepare_step,
+            cache_plan=scan_plan_cache is not None,
+            scan_plan_given=scan_plan_cache is not None and not prepare_step,
+            scan_plan_regs=not prepare_step
+            and scan_plan_cache is None
+            and t // scan_qn >= _V2Scan.SCAN_PLAN_REGS_FROM,
             sample_lane_adds=bool(
                 _option("TRTLLM_FLOODGATE_SAMPLE_LANE_ADDS", int(lane_adds), (0, 1))
             ),
@@ -3817,6 +4240,7 @@ class FloodgateScanRunner:
                 idx_block_table,
                 rows_per_request,
                 page,
+                prepare_step,
             )
         if (
             lists is None
@@ -3831,34 +4255,39 @@ class FloodgateScanRunner:
         scores = cls.scores_buffer(
             t, idx_block_table.shape[1] * page, q.device, sample_stride, sample_block
         )
-        idx_q3 = (
-            idx_q.view(torch.uint8)
-            .reshape(t // scan_qn, scan_qn * idx_heads, idx_q.shape[2])
-            .permute(1, 2, 0)
-        )
-        idx_w2 = idx_w.reshape(t, idx_heads)
-        if idx_w2.dtype != torch.float16:
-            idx_w2 = idx_w2.to(torch.float16)
-        idx_w2 = idx_w2.reshape(t // scan_qn, scan_qn * idx_heads).t()
+        if inline_rescale:
+            idx_q3, idx_w2 = idx_q.view(torch.uint8), idx_w
+        else:
+            idx_q3 = (
+                idx_q.view(torch.uint8)
+                .reshape(t // scan_qn, scan_qn * idx_heads, idx_q.shape[2])
+                .permute(1, 2, 0)
+            )
+            idx_w2 = idx_w.reshape(t, idx_heads)
+            if idx_w2.dtype != torch.float16:
+                idx_w2 = idx_w2.to(torch.float16)
+            idx_w2 = idx_w2.reshape(t // scan_qn, scan_qn * idx_heads).t()
         idx_kv2 = idx_kv.reshape(idx_kv.shape[0], -1)
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         if config not in cls.kernel_cache:
 
-            def dyn(x: torch.Tensor, lead: int, align: int = 16) -> cute.Tensor:
+            def dyn(x: torch.Tensor, lead: int | None, align: int = 16) -> cute.Tensor:
                 return cute.runtime.from_dlpack(x, assumed_align=align).mark_layout_dynamic(
                     leading_dim=lead
                 )
 
             args = [
                 dyn(idx_kv2, 1),
-                dyn(idx_q3, 1),
-                dyn(idx_w2, 0),
+                dyn(idx_q3, config.q_lead, 16 if config.vector_q or not inline_rescale else 1),
+                dyn(idx_w2, config.w_lead, idx_w.element_size() if inline_rescale else 16),
                 dyn(idx_block_table, 1, 4),
                 dyn(mla_block_table, 1, 4),
                 dyn(ctx_lens, 0, 4),
+                dyn(request_lens, 0, 4) if prepare_step else None,
                 dyn(plan, 1, 4) if plan is not None else None,
                 dyn(lists, 1),
                 dyn(states, 1),
+                dyn(clear_states, 1) if clear_states is not None else None,
                 dyn(scores, 1),
                 Int32(mla_block_scale),
                 Int32(mla_block_offset),
@@ -3875,9 +4304,11 @@ class FloodgateScanRunner:
             idx_block_table,
             mla_block_table,
             ctx_lens,
+            request_lens,
             plan,
             lists,
             states,
+            clear_states,
             scores,
             mla_block_scale,
             mla_block_offset,
