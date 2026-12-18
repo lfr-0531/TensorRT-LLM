@@ -423,6 +423,105 @@ def test_floodgate_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fg._list_cap(SimpleNamespace(max_seq_len=32768), 2049) == 8320
 
 
+@pytest.mark.parametrize(
+    "rows,heads,idx_heads,rpr,length,inline,list_gates,stages",
+    [
+        (128, 64, 32, 1, 8192, True, False, 6),
+        (192, 128, 64, 1, 8192, True, True, 8),
+        (256, 96, 32, 1, 8192, True, True, 9),
+        (256, 128, 64, 1, 8192, False, True, 6),
+        (128, 128, 64, 1, 32768, True, False, 6),
+        (256, 64, 32, 4, 8192, True, True, 6),
+        (256, 128, 64, 4, 8192, True, True, 5),
+        (512, 128, 64, 4, 8192, False, True, 6),
+        (128, 128, 64, 4, 32768, True, False, 5),
+        (128, 128, 64, 4, 32768, False, False, 5),
+    ],
+)
+def test_floodgate_scan_schedule(
+    rows: int,
+    heads: int,
+    idx_heads: int,
+    rpr: int,
+    length: int,
+    inline: bool,
+    list_gates: bool,
+    stages: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check dispatch and cache separation without compiling or launching a GPU kernel."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import scan_fp8
+
+    runner = FloodgateScanRunner
+    for name in (
+        "LIST_GATES",
+        "SCAN_STAGES",
+        "SCAN_RING_EXTRA",
+        "SCAN_ACC_STAGES",
+        "SCAN_GROUPS",
+        "LOCAL_SCORES",
+        "AGGREGATE_SCORED",
+        "SMEM_SAMPLE_HIST",
+        "PAIR_ROWS",
+    ):
+        monkeypatch.delenv("TRTLLM_FLOODGATE_" + name, raising=False)
+    monkeypatch.setattr(runner, "kernel_cache", {})
+    monkeypatch.setattr(runner, "_consts", {})
+    monkeypatch.setattr(scan_fp8.cute, "compile", Mock(return_value=Mock()))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0))
+    q = torch.empty(rows, heads, 576, device="cpu", dtype=torch.float8_e4m3fn)
+    table = q.new_empty((rows // rpr, length // 64), dtype=torch.int32)
+    monkeypatch.setattr(scan_fp8, "scan_plan", Mock(return_value=table.new_empty((76, PLAN_WORDS))))
+    lengths = table.new_full((rows,), length)
+    args = (
+        q,
+        q.new_empty((1, 576)),
+        table,
+        q.new_empty((rows, idx_heads, 128)),
+        q.new_empty((rows, idx_heads), dtype=torch.float32 if inline else torch.float16),
+        None,
+        q.new_empty((1, 64, 1, 132), dtype=torch.uint8),
+        table,
+        lengths,
+        q.new_empty((rows, heads, 512), dtype=torch.bfloat16),
+        1.0,
+        8192,
+    )
+
+    def run(first: bool = False) -> None:
+        request_lens = lengths if rpr == 1 else lengths[rpr - 1 :: rpr].contiguous()
+        runner.run(
+            *args,
+            max_clusters=76,
+            rows_per_request=rpr,
+            scan_rows=rpr,
+            scan_plan_cache={},
+            inline_rescale=inline,
+            request_lens=request_lens if first else None,
+        )
+
+    run()
+    cfg = next(iter(runner.kernel_cache))
+    assert (cfg.list_gates, cfg.scan_ring_stages) == (list_gates, stages)
+    assert cfg.local_scores == (rpr == 1 or heads == 128)
+    assert cfg.batch_q4 == (rpr == 4 and idx_heads == 64 and (inline or length == 8192))
+    if rpr == 4 and idx_heads == 64:
+        assert cfg.stagger_q4 == (not inline or length == 8192)
+    run(first=True)
+    producer = next(reversed(runner.kernel_cache))
+    assert producer.prepare_step and not producer.stagger_q4
+    assert producer.scan_ring_stages == (9 if stages == 9 else 6)
+
+    monkeypatch.setenv("TRTLLM_FLOODGATE_LIST_GATES", str(int(not list_gates)))
+    monkeypatch.setenv("TRTLLM_FLOODGATE_SCAN_RING_EXTRA", "1")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_LOCAL_SCORES", "1")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_AGGREGATE_SCORED", "0")
+    run()
+    override = next(reversed(runner.kernel_cache))
+    assert (override.list_gates, override.scan_ring_stages) == (not list_gates, 7)
+    assert override.local_scores and not override.batch_q4
+
+
 def _triton_device() -> torch.device:
     if os.environ.get("TRITON_INTERPRET") == "1":
         return torch.device("cpu")
@@ -702,6 +801,72 @@ def test_floodgate_q4_replay(batch: int, ctx: int, inline: bool) -> None:
             assert not states[direct, 1:].any()
             assert torch.equal(lists[direct, :2048].sort().values, ids.sort().values)
             assert (lists[direct, 2048:] == -1).all()
+
+
+@pytest.mark.parametrize(
+    "heads,idx_heads,rpr", [(96, 32, 1), (128, 64, 1), (64, 32, 4), (128, 64, 4)]
+)
+def test_floodgate_multirow_publication(
+    heads: int, idx_heads: int, rpr: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check full and partial publication batches against independently released warp counts."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_LOCAL_SCORES", "0")
+    monkeypatch.setenv("TRTLLM_FLOODGATE_DIST_GATES", "0")
+    rows, cap = 256, 8704
+    requests = rows // rpr
+    paired = rpr == 4 and heads == 64
+    runner = FloodgateScanRunner
+    # Reuse one request's K pages and vary the causal boundaries. Two clusters
+    # force multiple publication batches, split requests and gaps of direct rows.
+    inp = _make_decode_inputs(1, rpr, cap, heads, idx_heads)
+    table = inp["idx_bt"].repeat(requests, 1)
+    last = table.new_tensor([8192, 2112, 2113, 1, 2049, 2048, 8500, 4097]).repeat(requests // 8)
+    last[-1] = 8192  # Shift the cluster boundary into the next request.
+    offsets = torch.arange(1 - rpr, 1, device=table.device, dtype=torch.int32)
+    lengths = (last[:, None] + offsets).clamp_min(0).flatten()
+    q = inp["q"].new_empty((rows, heads, 576))
+    out = q.new_empty((rows, heads, 512), dtype=torch.bfloat16)
+    iq = inp["iq"].repeat(requests, 1, 1)
+    iw = inp["iw"].repeat(requests, 1)
+    scores = runner.scores_buffer(rows, cap, table.device, 8)
+
+    def scan(aggregate: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        monkeypatch.setenv("TRTLLM_FLOODGATE_AGGREGATE_SCORED", str(int(aggregate)))
+        lists, states = runner.scratch(rows, cap, table.device)
+        lists.fill_(-1)
+        scores.fill_(torch.nan)
+        runner.run(
+            q,
+            inp["kv_pool"],
+            table,
+            iq,
+            iw,
+            None,
+            inp["idx_kv"],
+            table,
+            lengths,
+            out,
+            inp["scale"],
+            cap,
+            lists=lists,
+            states=states,
+            rows_per_request=rpr,
+            scan_rows=rpr,
+            pair_rows=paired,
+            sample_z=0.5,
+            max_clusters=2,
+            list_gates=aggregate,
+            scan_plan_cache={},
+        )
+        width = cap * (2 if paired else 1)
+        return scores.view(torch.int16).clone(), states, lists.view(-1, width).sort().values
+
+    reference = scan(False)
+    actual = scan(True)
+    for got, expected in zip(actual, reference, strict=True):
+        assert torch.equal(got, expected)
 
 
 def test_floodgate_direct_pairs() -> None:

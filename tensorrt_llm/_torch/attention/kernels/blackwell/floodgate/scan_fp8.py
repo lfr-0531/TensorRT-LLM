@@ -378,6 +378,7 @@ class _ScanConfig:
     local_scores: bool
     warp_gate: bool
     aggregate_scored: bool
+    batch_q4: bool
     pipeline_q4: bool
     logical_q4: bool
     stagger_q4: bool
@@ -453,6 +454,9 @@ class _V2Scan:
 
     def __init__(self, config: _ScanConfig) -> None:
         self.cfg = config
+        self.vector_q4_list = (
+            config.batch_q4 and config.list_gates and config.vector_q and config.scan_plan_given
+        )
         self.q_max = FP16_SAFE_DOT / (self.index_dim**0.5 * 448.0)
         self.streaming_q1 = (
             config.scan_plan_given
@@ -910,8 +914,13 @@ class _V2Scan:
         stride = 2 if self.cfg.pair_rows else 1
         page = self.cfg.page_size
         for row in cutlass.range(bidx * stride, scan.batch, 2 * scan.clusters * stride, unroll=1):
-            extent = self._scan_len(scan.mCtxLens, row // self.cfg.scan_qn)
-            if extent <= self.cfg.direct_limit:
+            if cutlass.const_expr(threads == self.threads_per_cta and self.vector_q4_list):
+                # The entire CTA participates only when the plan has no scored items.
+                direct = cutlass.Boolean(True)
+            else:
+                extent = self._scan_len(scan.mCtxLens, row // self.cfg.scan_qn)
+                direct = extent <= self.cfg.direct_limit
+            if direct:
                 # The later query owns the longer causal prefix in a pair.
                 length = cutlass.max(self._row_len(scan.mCtxLens, row + stride - 1), 0)
                 if t == 0:
@@ -1492,6 +1501,14 @@ class _V2Scan:
                 sIW[base + i * width, slot] = Float16(weights[i] * unit)
 
     @cute.jit
+    def _rescale_vectors(
+        self, scan, row, t, slot, batch: cutlass.Constexpr, nthr: cutlass.Constexpr
+    ) -> None:
+        vectors = [self._load_head(scan, row, t + j * nthr) for j in range(batch)]
+        for j in cutlass.range_constexpr(batch):
+            self._rescale_head(scan, t + j * nthr, slot, vectors[j])
+
+    @cute.jit
     def _rescale_row(
         self,
         scan: SimpleNamespace,
@@ -1522,10 +1539,12 @@ class _V2Scan:
         # Keep several independent vector reads in flight, particularly on the two tail warps.
         batch = min(8 if self.cfg.vector_q else 1, nvec // nthr)
         if cutlass.const_expr(batch > 0 and nvec % (batch * nthr) == 0):
-            for start in cutlass.range(0, nvec, batch * nthr, unroll=1):
-                v = [self._load_head(scan, row, t + start + j * nthr) for j in range(batch)]
-                for j in cutlass.range_constexpr(batch):
-                    self._rescale_head(scan, t + start + j * nthr, slot, v[j])
+            if cutlass.const_expr(self.vector_q4_list):
+                for start in cutlass.range_constexpr(0, nvec, batch * nthr):
+                    self._rescale_vectors(scan, row, t + start, slot, batch, nthr)
+            else:
+                for start in cutlass.range(0, nvec, batch * nthr, unroll=1):
+                    self._rescale_vectors(scan, row, t + start, slot, batch, nthr)
         else:
             for i in cutlass.range(t, nvec, nthr, unroll=1):
                 raw = self._load_head(scan, row, i)
@@ -1605,6 +1624,9 @@ class _V2Scan:
         pend = Int32(0)
         pstart = Int32(0)
         psm = Int32(0)
+        batch_count = Int32(0)
+        batch_row = Int32(0)
+        batch_steps = Int32(0)
         if cutlass.const_expr(self.short_list):
             scan = SimpleNamespace(**vars(scan), short=self._short_slice(scan))
         if cutlass.const_expr(self.owner_gate):
@@ -1653,7 +1675,19 @@ class _V2Scan:
                         )
                     psm = nsm
                 if prow >= 0:
-                    self._count_scored(scan, group, prow, steps - pstart, pend)
+                    if cutlass.const_expr(self.cfg.batch_q4):
+                        # Four lanes remember each completed scan row. No gate
+                        # consumes the counts until we reach the first side item.
+                        lane = cute.arch.lane_idx()
+                        if lane // 4 == batch_count:
+                            batch_row = prow * 4 + lane % 4
+                            batch_steps = steps - pstart
+                        batch_count += 1
+                        if batch_count == 8 or kind != self.ITEM_MAIN:
+                            self._publish_q4(scan, group, batch_row, batch_steps, batch_count)
+                            batch_count = Int32(0)
+                    else:
+                        self._count_scored(scan, group, prow, steps - pstart, pend)
                 pstart = steps
                 prow = Int32(-1)
                 if kind == self.ITEM_MAIN:
@@ -1733,6 +1767,17 @@ class _V2Scan:
             # Retain the cluster fence before the final cluster rendezvous and TMEM free.
             if scan.short[0]:
                 fence_acq_rel_cluster()
+
+    @cute.jit
+    def _publish_q4(
+        self, scan: SimpleNamespace, group: Int32, row: Int32, steps: Int32, count: Int32
+    ) -> None:
+        """Release up to eight requests with one barrier after the last sample stores."""
+        cute.arch.barrier(
+            barrier_id=self.gate_barrier_id, number_of_threads=128 * self.cfg.scan_groups
+        )
+        if group == 0 and cute.arch.warp_idx() % 4 == 0 and cute.arch.lane_idx() < count * 4:
+            red_add_release_global(self._state_addr(scan.states_base, row) + 8, steps * 4)
 
     @cute.jit
     def _count_scored(
@@ -1907,11 +1952,31 @@ class _V2Scan:
                     self._store_score(
                         scan, row, q, s, score_addr, key, pos, length, score_bits[q], policy
                     )
-        if cutlass.const_expr(nload < self.cfg.scan_qn):
+        if cutlass.const_expr(self.cfg.batch_q4):
+            self._store_q4(scan, row, s, score_addr, key, pos, length, score_bits, policy)
+        elif cutlass.const_expr(nload < self.cfg.scan_qn):
             for q in cutlass.range_constexpr(self.cfg.scan_qn):
                 self._store_score(
                     scan, row, q, s, score_addr, key, pos, length, score_bits[q], policy
                 )
+
+    @cute.jit
+    def _store_q4(self, scan, row, s, addr, key, pos, length, bits: list[Int32], policy) -> None:
+        """Store four causal rows together. Warp two owns all 16 samples of the tile."""
+        if scan.use_local:
+            for q in cutlass.range_constexpr(4):
+                index = (s * 4 + q) * self.scan_tile + key
+                st_shared_u16(scan.local_base + index * 2, bits[q])
+        if cute.arch.make_warp_uniform(key // 32) == 2 or not scan.use_local:
+            for q in cutlass.range_constexpr(4):
+                keep = pos < length - (3 - q)
+                sample = keep and key >= 64 and key < 80
+                if keep and (sample or not scan.use_local):
+                    st_global_u16_policy(addr + scan.scores_stride * (2 * q), bits[q], policy)
+            if cute.arch.make_warp_uniform(key // 32) == 2:
+                for q in cutlass.range_constexpr(4):
+                    sample = pos < length - (3 - q) and key < 80
+                    self._add_sample(scan, row, q, row * 4 + q, length, bits[q], sample)
 
     @cute.jit
     def _store_score(
@@ -2199,11 +2264,18 @@ class _V2Scan:
         g_total = cute.arch.shuffle_sync(incl, 31)
         for i in cutlass.range(wid * 32 + lane, n_slots * 256, nthr, unroll=1):
             st_shared_i32(loh + i * 4, Int32(0))
-        if rank_g > 0:
+        poll = rank_g > 0
+        if cutlass.const_expr(self.vector_q4_list):
+            poll = poll and wid == 0
+        if poll:
             state = self._state_addr(scan.states_base, qg)
             while ld_acquire_gpu(state + 8) < 8 * st_g:
                 nanosleep(Int32(64))
-        cute.arch.sync_warp()
+        if cutlass.const_expr(self.vector_q4_list):
+            # Warp zero acquires every gate's samples on behalf of the CTA.
+            cute.arch.barrier(barrier_id=self.gate_barrier_id, number_of_threads=nthr)
+        else:
+            cute.arch.sync_warp()
         if g_total > 0:
             (ga, sa, na, addr) = self._gate_item(scan, wid, g_total, gs, gn, qg, ns_g)
             wa0, wa1, wa2, wa3 = ldg_cg_v4_if(addr, Int32(wid < g_total))
@@ -4115,12 +4187,10 @@ class FloodgateScanRunner:
         longest = max_row_len
         if longest is None:
             longest = idx_block_table.shape[1] * idx_kv.shape[1]
-        if list_gates is None:
-            default = cls.default_list_gates(longest, t, rows_per_request, idx_q.shape[1])
-            list_gates = bool(_option("TRTLLM_FLOODGATE_LIST_GATES", int(default), (0, 1)))
         page = idx_kv.shape[1]
         idx_heads = idx_q.shape[1]
         scan_cols = scan_qn * idx_heads
+        prepare_step = request_lens is not None
         if page not in (32, 64, 128) or sample_stride not in (4, 8) or sample_block not in (1, 16):
             raise ValueError("Expected 32/64/128-key pages and V2 sample stride 4/8, block 1/16")
         if (
@@ -4134,17 +4204,35 @@ class FloodgateScanRunner:
             or scan_cols % 16
         ):
             raise ValueError("Invalid indexer query grouping or MMA shape")
+        slice_tiles = (t // scan_qn * ((longest + 255) // 256) + clusters - 1) // clusters
+        # Only a single pass over K can stream without evicting later query groups' inputs.
+        streaming = (
+            scan_qn == rows_per_request
+            and t // rows_per_request * longest >= SCAN_EVICT_FIRST_MIN_KEYS
+        )
+        streaming_q1 = (
+            streaming
+            and inline_rescale
+            and rows_per_request == 1
+            and idx_heads in (32, 64)
+            and topk < longest <= LIST_GATES_MAX_LEN
+            and slice_tiles <= 128
+        )
+        if list_gates is None:
+            default = cls.default_list_gates(longest, t, rows_per_request, idx_heads)
+            # With at most one gate per CTA, cyclic owners avoid recomputing
+            # the same histogram refinement on every slice of a split row.
+            if streaming_q1 and clusters < t <= 2 * clusters:
+                default = False
+            list_gates = bool(_option("TRTLLM_FLOODGATE_LIST_GATES", int(default), (0, 1)))
         if chunk_steps is None:
             chunk_steps = _option("TRTLLM_FLOODGATE_CHUNK_STEPS", 16)
         if not 1 <= chunk_steps <= PLAN_BLOCKS // (128 // page):
             raise ValueError(
                 f"chunk_steps={chunk_steps} exceeds the 64-page item limit for page size {page}"
             )
-        scan_stages = _option("TRTLLM_FLOODGATE_SCAN_STAGES", scan_stages)
         if scan_acc_stages is None:
             scan_acc_stages = _option("TRTLLM_FLOODGATE_SCAN_ACC_STAGES", 0)
-        if scan_stages <= 0 or scan_acc_stages < 0:
-            raise ValueError("Expected positive K stages and nonnegative accumulator stage cap")
         acc_stages = min(scan_acc_stages or 8, 8, 512 // scan_cols)
         if scan_groups is None:
             scan_groups = 2 if t == 1 and scan_qn == 1 else 3
@@ -4153,17 +4241,7 @@ class FloodgateScanRunner:
             scan_loader_ptx = bool(_option("TRTLLM_FLOODGATE_SCAN_LOADER_PTX", 1, (0, 1)))
         if umma_ptx is None:
             umma_ptx = True
-        ring_cap = 3 if scan_cols <= 64 else 2 if scan_cols <= 128 else 1
-        if scan_ring_extra is None:
-            scan_ring_extra = _option("TRTLLM_FLOODGATE_SCAN_RING_EXTRA", 0)
-        scan_ring_extra = max(0, min(scan_ring_extra, ring_cap))
-
-        # Only a single pass over K can stream without evicting later query groups' inputs.
         mode = os.environ.get("TRTLLM_FLOODGATE_SCAN_EVICT_FIRST", "auto")
-        streaming = (
-            scan_qn == rows_per_request
-            and t // rows_per_request * longest >= SCAN_EVICT_FIRST_MIN_KEYS
-        )
         if mode not in ("auto", "0", "1"):
             raise ValueError("TRTLLM_FLOODGATE_SCAN_EVICT_FIRST must be auto, 0 or 1")
         scan_evict_first = streaming if mode == "auto" else mode == "1"
@@ -4179,7 +4257,6 @@ class FloodgateScanRunner:
         lane_adds = scan_qn >= 4 or t // scan_qn * sample_stride >= SAMPLE_LANE_ADDS_FROM
         if smem_sample_hist and 2 * scan_qn > 4 * scan_groups:
             raise ValueError("Shared histograms require two histogram arrays per query row")
-        slice_tiles = (t // scan_qn * ((longest + 255) // 256) + clusters - 1) // clusters
         if list_window is None:
             list_window = slice_tiles > LIST_WINDOW_FROM_TILES
 
@@ -4192,6 +4269,61 @@ class FloodgateScanRunner:
             and acc_stages == 2
             and longest > topk
             and slice_tiles > acc_stages
+        )
+        cached_q4 = logical_q4 and scan_plan_cache is not None and not prepare_step
+        long_q4 = (
+            cached_q4
+            and not list_gates
+            and streaming
+            and longest > LIST_GATES_MAX_LEN
+            and slice_tiles <= 64
+        )
+        aggregate_scored = bool(_option("TRTLLM_FLOODGATE_AGGREGATE_SCORED", 1, (0, 1)))
+        batch_q4 = (
+            logical_q4
+            and (
+                (list_gates and t >= 256 and longest <= LIST_GATES_MAX_LEN)
+                or (long_q4 and inline_rescale)
+            )
+            and sample_stride == 8
+            and sample_block == 16
+            and aggregate_scored
+            and not smem_sample_hist
+        )
+        # A five-stage K ring gives three scoring groups eight scale slots.
+        # Keep the deeper ring on long slices that also select gates locally.
+        short_inline_q4 = cached_q4 and batch_q4 and inline_rescale and slice_tiles <= 32
+        if (
+            (short_inline_q4 or long_q4)
+            and scan_stages == 6
+            and scan_ring_extra is None
+            and os.environ.get("TRTLLM_FLOODGATE_SCAN_RING_EXTRA", "auto") == "auto"
+        ):
+            scan_stages = 5
+        scan_stages = _option("TRTLLM_FLOODGATE_SCAN_STAGES", scan_stages)
+        if scan_stages <= 0 or scan_acc_stages < 0:
+            raise ValueError("Expected positive K stages and nonnegative accumulator stage cap")
+        ring_cap = 3 if scan_cols <= 64 else 2 if scan_cols <= 128 else 1
+        if scan_ring_extra is None:
+            # Deepen the K pipeline only when the local score slice still fits.
+            extra = 0
+            if streaming_q1 and t > 2 * clusters and scan_stages == 6:
+                if slice_tiles > LIST_WINDOW_FROM_TILES:
+                    extra = 3
+                elif not prepare_step:
+                    extra = 2
+            scan_ring_extra = _option("TRTLLM_FLOODGATE_SCAN_RING_EXTRA", extra)
+        scan_ring_extra = max(0, min(scan_ring_extra, ring_cap))
+
+        # Paired Q4 can stage score vectors and MLA pages together with cp.async
+        # while the list warps wait for the sample histograms.
+        stage_pairs = (
+            pair_rows
+            and scan_qn == 4
+            and idx_heads == 32
+            and t >= 256
+            and topk < longest <= LIST_GATES_MAX_LEN
+            and list_gates
         )
         gate_owner = _choice("TRTLLM_FLOODGATE_W3_GATE_OWNER", "locality", ("locality", "cyclic"))
         q4_prefix = _choice("TRTLLM_FLOODGATE_W3_Q4_PREFIX", "packed", ("packed", "serial"))
@@ -4241,7 +4373,6 @@ class FloodgateScanRunner:
             assert clear_states.data_ptr() % 16 == 0
             if states is not None:
                 assert abs(clear_states.data_ptr() - states.data_ptr()) >= clear_states.nbytes
-        prepare_step = request_lens is not None
         if request_lens is not None:
             assert request_lens.shape == (t // rows_per_request,)
             assert request_lens.dtype == ctx_lens.dtype == torch.int32
@@ -4281,18 +4412,17 @@ class FloodgateScanRunner:
             chunk_steps=chunk_steps,
             scan_groups=scan_groups,
             scan_loader_ptx=scan_loader_ptx,
-            local_scores=bool(_option("TRTLLM_FLOODGATE_LOCAL_SCORES", 1, (0, 1))),
+            local_scores=bool(
+                _option("TRTLLM_FLOODGATE_LOCAL_SCORES", int(not stage_pairs), (0, 1))
+            ),
             warp_gate=bool(_option("TRTLLM_FLOODGATE_WARP_GATE", 1, (0, 1))),
-            aggregate_scored=bool(_option("TRTLLM_FLOODGATE_AGGREGATE_SCORED", 1, (0, 1))),
+            aggregate_scored=aggregate_scored,
+            batch_q4=batch_q4,
             pipeline_q4=bool(_option("TRTLLM_FLOODGATE_PIPELINE_Q4", 1, (0, 1)))
             and scan_qn == 4
             and scan_cols == 256,
             logical_q4=logical_q4,
-            # Only long Q4 scans amortize the intermediate TMEM wait.
-            stagger_q4=logical_q4
-            and streaming
-            and not prepare_step
-            and scan_plan_cache is not None,
+            stagger_q4=cached_q4 and (list_gates if batch_q4 else streaming),
             locality_gates=unpaired_q4
             and not list_gates
             and 0 < t <= 2 * clusters
