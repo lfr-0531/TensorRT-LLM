@@ -395,10 +395,13 @@ def run_attend_only(
 _PreparedIndexer = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
-def _prefer_external_q4(md, rows: int, n: int, heads: int) -> bool:
-    """Large 4-row MTP3 scans outpace inline multi-row Q4 rescaling with a filtered Triton pass."""
+EXTERNAL_Q4_MIN_ROWS = 256
+
+
+def _prefer_external_q4(md, rows: int, n: int, heads: int, min_rows: int = EXTERNAL_Q4_MIN_ROWS) -> bool:
+    """Large 4-row MTP3 scans outpace inline multi-row Q4 rescaling with a Triton pass."""
     return (
-        rows >= OVERLAP_Q4_MIN_ROWS
+        rows >= min_rows
         and n == 4
         and heads in (32, 64)
         and _wide_scan(md, 4, heads)
@@ -415,7 +418,13 @@ def _overlap_rescale(mla, md, rows: int, indexer_intermediates) -> bool:
     if (
         indexer is None
         or rows != 4 * md.num_generations
-        or not _prefer_external_q4(md, rows, 4, indexer.n_heads)
+        or not _prefer_external_q4(
+            md,
+            rows,
+            4,
+            indexer.n_heads,
+            OVERLAP_Q4_MIN_ROWS if indexer.n_heads == 64 else EXTERNAL_Q4_MIN_ROWS,
+        )
         or os.environ.get(INLINE_RESCALE_ENV, "auto") != "auto"
         or getattr(mla, "aux_stream", None) is None
         or not indexer_intermediates[0].is_contiguous()
@@ -435,7 +444,6 @@ def _rescale_indexer(
     *,
     topk: int,
     overlap: bool,
-    filter_short: bool = False,
 ) -> _PreparedIndexer:
     from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.fp8_shift import (
         rescale_fp8_tokens,
@@ -444,7 +452,7 @@ def _rescale_indexer(
     start = md.num_ctx_tokens
     end = start + lists.shape[0]
     lengths = None
-    if overlap or filter_short:
+    if overlap:
         lengths = md.kv_lens_cuda[md.num_contexts : md.num_contexts + md.num_generations]
     q_fp8, _, _, weights, _ = indexer_intermediates
     idx_q, idx_w = rescale_fp8_tokens(
@@ -523,7 +531,6 @@ def run(
                 states,
                 topk=topk,
                 overlap=False,
-                filter_short=prefer_ext,
             )
     else:
         idx_q, idx_w, lists, states = prepared
