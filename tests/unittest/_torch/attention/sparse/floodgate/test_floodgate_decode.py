@@ -1261,7 +1261,7 @@ def test_scan_plan_cache(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     fg.run(single, md, intermediates, iq.new_empty(rows, heads, 576))
     assert scan.call_args.kwargs["clear_states"] is None
     assert scan.call_args.kwargs["scan_plan_cache"] is None
-    assert rescale.call_count == {"inline": 0, "overlap": 3, "serial": 3}[mode]
+    assert rescale.call_count == {"inline": 0, "overlap": 2, "serial": 3}[mode]
     if overlap:
         for value in ("1", "0"):
             monkeypatch.setenv(fg.INLINE_RESCALE_ENV, value)
