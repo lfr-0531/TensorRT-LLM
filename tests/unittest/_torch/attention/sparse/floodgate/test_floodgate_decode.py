@@ -473,7 +473,8 @@ def test_floodgate_scan_schedule(
         monkeypatch.delenv("TRTLLM_FLOODGATE_" + name, raising=False)
     monkeypatch.setattr(runner, "kernel_cache", {})
     monkeypatch.setattr(runner, "_consts", {})
-    monkeypatch.setattr(scan_fp8.cute, "compile", Mock(return_value=Mock()))
+    compile_scan = Mock(return_value=Mock())
+    monkeypatch.setattr(scan_fp8.cute, "compile", compile_scan)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0))
     q = torch.empty(rows, heads, 576, device="cpu", dtype=torch.float8_e4m3fn)
     table = q.new_empty((rows // rpr, length // 64), dtype=torch.int32)
@@ -509,6 +510,9 @@ def test_floodgate_scan_schedule(
     run()
     cfg = next(iter(runner.kernel_cache))
     assert (cfg.list_gates, cfg.scan_ring_stages) == (list_gates, stages)
+    assert cfg.wide_list == (rows >= 128 and cfg.list_window and not cfg.pair_rows)
+    kernel = compile_scan.call_args.args[0]
+    assert kernel.wide_masks == (cfg.wide_list and (rpr == 4 or stages <= 6))
     assert cfg.local_scores == (rpr == 1 or heads == 128 or length > 16384)
     assert cfg.batch_q4 == (rpr == 4 and idx_heads == 64 and (inline or rows >= 256))
     if rpr == 4 and idx_heads == 64:
@@ -873,6 +877,80 @@ def test_floodgate_multirow_publication(
     actual = scan(True)
     for got, expected in zip(actual, reference, strict=True):
         assert torch.equal(got, expected)
+
+
+@pytest.mark.parametrize("rpr", [1, 4])
+def test_floodgate_windowed_ties(rpr: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check every state word and list entry with signed-zero gates and unsampled NaNs."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+    runner = FloodgateScanRunner
+    monkeypatch.setenv("TRTLLM_FLOODGATE_LOCAL_SCORES", "0")
+    device = torch.device("cuda:0")
+    rows, length, capacity = 256, 8192, 163840
+    inp = _make_decode_inputs(1, rpr, length, 128, 64, device=device)
+    if runner.cta_pairs() < 38:
+        pytest.skip("Requires 38 resident CTA pairs")
+    table = inp["idx_bt"].repeat(rows // rpr, 1)
+    table = torch.nn.functional.pad(table, (0, (capacity - length) // 64), value=-1)
+    lens = length - torch.arange(rows, device=device, dtype=torch.int32) % 4
+    if rpr == 4:
+        lens = lens.view(-1, 4).flip(1).flatten()
+    # A unit dot product with one nonzero weight reproduces the FP16 scales.
+    iq = torch.zeros(rows, 64, 128, device=device)
+    iq[:, 0, 0] = 1
+    iw = iq[:, :, 0].half().contiguous()
+    packed = inp["idx_kv"].flatten(1)
+    packed[:, : 64 * 128].fill_(0x38)  # E4M3 1.0
+    pos = torch.arange(length, device=device)
+    sample = pos % 128 // 16 == 4
+    scale = torch.tensor([0.0, -0.0, -1.0, float("nan"), 1.0, -1.0, 0.0, 1.0], device=device)
+    score = scale.repeat(length // 8)
+    # The 264th sample is +0 and the 265th is -0 in the ordered FP16 histogram.
+    score[sample] = torch.tensor([1.0] * 263 + [0.0] + [-0.0] * 760, device=device)
+    packed[:, 64 * 128 :].view(torch.float32).copy_(score.view(-1, 64))
+    lists, states = runner.scratch(rows, length, device)
+    lists.fill_(-1)
+    runner.run(
+        inp["q"].new_empty((rows, 128, 576)),
+        inp["kv_pool"],
+        table,
+        iq.to(torch.float8_e4m3fn),
+        iw,
+        None,
+        inp["idx_kv"],
+        table,
+        lens,
+        iq.new_empty((rows, 128, 512), dtype=torch.bfloat16),
+        1.0,
+        length,
+        lists=lists,
+        states=states,
+        sample_z=0.5,
+        rows_per_request=rpr,
+        scan_rows=rpr,
+        max_clusters=38,
+        max_row_len=capacity,
+        scan_plan_cache={},
+    )
+    valid = pos[None, :] < lens[:, None]
+    keep = valid & (score >= 0)
+    expected = torch.zeros_like(states)
+    expected[:, 0] = keep.sum(1)
+    expected[:, 2] = 8 * 32
+    expected[:, 4] = (lens != length).int() * 0x8000
+    expected[:, 3] = 0x10000 | expected[:, 4]
+    expected[:, 32 + 0xBC] = 263
+    expected[:, 32 + 0x80] = 1
+    expected[:, 32 + 0x7F] = 760
+    assert torch.equal(states, expected)
+    ids = torch.where(keep, pos.int(), -1)
+    assert torch.equal(lists.sort().values, ids.sort().values)
+    actual = runner.scores_buffer(rows, capacity, device, 8)[:, :length]
+    ref = score.half().expand_as(actual)
+    assert torch.equal(actual.isnan() & valid, ref.isnan() & valid)
+    finite = valid & ~ref.isnan()
+    assert torch.equal(actual.view(torch.int16)[finite], ref.view(torch.int16)[finite])
 
 
 def test_floodgate_direct_pairs() -> None:
@@ -1505,6 +1583,7 @@ def test_floodgate_kimi_k31_cuda_graph(heads):
         (96, True, (1153,)),
         (128, True, (1,)),
         # Only even CTAs publish for 64 heads. Exercise one, two, three and eight tiles.
+        (64, True, (2150,)),
         (64, False, (1152, 1153)),
         (64, True, (2304, 2305)),
         (64, True, (0, 8192)),
@@ -1673,6 +1752,132 @@ def test_floodgate_helper_exact(monkeypatch: pytest.MonkeyPatch) -> None:
         # The chosen split gets weight 2**3. Each other split gets weight one.
         expected = (payload[:, :512].sum(0) + 7 * payload[chosen, :512]) / 16
         assert torch.equal(out[0].float(), expected)
+
+
+@pytest.mark.parametrize("rows,splits", [(8, 8), (32, 2)])
+def test_floodgate_48h_reduction(rows: int, splits: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare the two-split TMEM merge and eight-split vector loads to the FP32 reducer."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+    runner = VarlenSparseMlaDecodeRunner
+    for knob in ("SC_TMEM", "SC_HELPERS", "ATTEND_HELPERS", "SC_LEAN", "SPLIT_KV"):
+        monkeypatch.delenv("TRTLLM_FLOODGATE_" + knob, raising=False)
+    device = torch.device("cuda:0")
+    cap, heads = 8192, 48
+    inp = _make_decode_inputs(rows, 1, 4096, heads, 32, device=device)
+    if runner.cta_pairs() < 76:
+        pytest.skip("Requires 76 resident CTA pairs")
+    lists, states = runner.scratch(rows, cap, device)
+    lists.fill_(-1)
+    lists[:, :4096] = torch.arange(rows * 4096, device=device).view(rows, 4096)
+    states.zero_()
+    states[:, 0] = states.new_tensor([0, 1, 64, 128, 129, 2048, 2203, 4096]).repeat(rows // 8)
+    control = states.clone()
+    storage = torch.full((rows * heads + 16, 512), -123, dtype=torch.bfloat16, device=device)
+    out = storage[:-16].view(rows, heads, 512)
+    ref = torch.empty_like(out)
+
+    def attend(epoch: int, dst: torch.Tensor, counters: torch.Tensor, optimized: bool) -> None:
+        dst.fill_(torch.nan)
+        runner.run(
+            inp["q"],
+            inp["kv_pool"],
+            inp["idx_bt"],
+            inp["iq"],
+            inp["iw"],
+            None,
+            inp["idx_kv"],
+            inp["idx_bt"],
+            inp["kv_lens"],
+            dst,
+            inp["scale"],
+            cap,
+            lists=lists,
+            states=counters,
+            attend_only=True,
+            attend_epoch=epoch,
+            attend_q_early=epoch == 0,
+            pdl=True,
+            max_clusters=76,
+            split_kv=None if optimized else splits,
+            split_combine=None if optimized else False,
+        )
+        assert runner.switches["split_combine"] == (optimized and splits == 2)
+        assert runner.switches["split_combine_tmem"] == (optimized and splits == 2)
+        assert runner.switches["prefetch_splits"] == (8 if optimized and splits == 8 else 0)
+
+    for epoch in range(3):
+        attend(epoch, ref, control, False)
+        attend(epoch, out, states, True)
+        assert (storage[-16:] == -123).all()
+        assert not out[states[:, 0] == 0].any()
+        if splits == 8:
+            assert torch.equal(out, ref)
+        active = states[:, 0] > 0
+        similarity = torch.nn.functional.cosine_similarity(
+            out[active].float().flatten(1), ref[active].float().flatten(1)
+        )
+        assert (similarity >= 0.99999).all()
+        states[:, 0] = states[:, 0].roll(1)
+        control[:, 0] = states[:, 0]
+
+
+@pytest.mark.parametrize("rows,clusters,stream", [(64, 2, False), (65, 2, False), (73, 17, True)])
+def test_floodgate_persistent_counts(rows: int, clusters: int, stream: bool) -> None:
+    """Vary a cluster's row lengths across waves and refresh them on each layer."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Blackwell SM100/SM103 required")
+    runner = VarlenSparseMlaDecodeRunner
+    device = torch.device("cuda:0")
+    cap, heads = 4096, 128
+    inp = _make_decode_inputs(1, 1, cap, heads, 64, device=device)
+    if runner.cta_pairs() < clusters:
+        pytest.skip("Not enough resident CTA pairs")
+    table = inp["idx_bt"].expand(rows, -1)
+    lists, states = runner.scratch(rows, cap, device)
+    lists.copy_(torch.arange(cap, device=device))
+    states.zero_()
+    counts = states.new_tensor([0, 1, 64, 128, 129, 2048, 2203, 4096])
+    q = inp["q"].new_zeros((rows, heads, 576))
+    out = q.new_empty((rows, heads, 512), dtype=torch.bfloat16)
+    # Zero Q makes the exact answer a prefix mean. Distinct values in adjacent
+    # tiles expose stale tile counts and incorrect masks.
+    values = (torch.arange(cap, device=device) // 128 % 4 + 1).float()
+    kv = values[:, None].expand(-1, 576).to(q.dtype).contiguous()
+    sums = torch.nn.functional.pad(values.cumsum(0), (1, 0))
+    lens = states.new_full((rows,), cap)
+    for epoch in range(2):
+        states[:, 0] = counts.roll(epoch).repeat(math.ceil(rows / len(counts)))[:rows]
+        out.fill_(torch.nan)
+        runner.run(
+            q,
+            kv,
+            table,
+            inp["iq"],
+            inp["iw"],
+            None,
+            inp["idx_kv"],
+            table,
+            lens,
+            out,
+            inp["scale"],
+            cap,
+            lists=lists,
+            states=states,
+            attend_only=True,
+            pdl=True,
+            attend_epoch=epoch,
+            max_clusters=clusters,
+            stream_k=stream,
+            sk_kept=stream,
+        )
+        assert runner.switches["cache_counts"] == (not stream and rows <= 32 * clusters)
+        assert runner.switches["sk_kept"] == stream
+        kept = states[:, 0].long()
+        expected = sums[kept] / kept.clamp_min(1)
+        torch.testing.assert_close(
+            out.float(), expected[:, None, None].expand_as(out), rtol=0.006, atol=0
+        )
 
 
 def test_floodgate_48h_mtp_unpaired() -> None:

@@ -368,6 +368,7 @@ class _VarlenSparseMlaBaseFP8:
         # The reduction kernel is a programmatic dependent launch: it waits for the main grid at
         # its start (a subclass that launches it so sets this).
         self.reducer_after_primary = False
+        self.prefetch_splits = 0
         self.reducer_d_tile = self.latent_dim // reducer_d_tiles
         mma_qk_tiler_k = self.rope_dim * 2
         self.mma_qk_tiler = (
@@ -610,6 +611,14 @@ class _VarlenSparseMlaBaseFP8:
             local_split_kv = cute.ceil_div(k_tile_total, k_tile_per_cta)
 
             gLSE = mAccLSE[q_tile_row, None, q_tile, bidz]
+            gAccO = mAccO[q_tile_row, None, None, q_tile, bidz]
+            if cutlass.const_expr(self.prefetch_splits):
+                # Each of 128 threads owns four adjacent FP32 columns. Start
+                # the live loads before warp zero computes the LSE weights.
+                values = []
+                for i in cutlass.range_constexpr(self.prefetch_splits):
+                    partial = gAccO[i, None].iterator.toint() + 16 * tidx
+                    values.append(ldg_f32x4_if(partial, Int32(i < local_split_kv)))
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
             if warp_idx == 0:
                 # calculate the global lse and exp ^ (local_lse - global_lse)
@@ -679,25 +688,33 @@ class _VarlenSparseMlaBaseFP8:
             fragment_elements = elements_per_thread
             if cutlass.const_expr(self.o_dtype == cutlass.Float8E4M3FN):
                 fragment_elements = max(4, elements_per_thread)
-            gAccO = mAccO[q_tile_row, None, None, q_tile, bidz]
             rAccO = cute.make_rmem_tensor(cute.make_layout(fragment_elements), self.acc_dtype)
             rO = cute.make_rmem_tensor(cute.make_layout(fragment_elements), self.o_dtype)
             rAccO.fill(0.0)
-            for i in range(local_split_kv):
-                for j in cutlass.range_constexpr(elements_per_thread):
+            if cutlass.const_expr(self.prefetch_splits):
+                for i in cutlass.range_constexpr(self.prefetch_splits):
+                    if i < local_split_kv:
+                        for j in cutlass.range_constexpr(4):
+                            rAccO[j] += values[i][j] * smem_lse_scale[i]
+            else:
+                for i in range(local_split_kv):
+                    for j in cutlass.range_constexpr(elements_per_thread):
+                        element_idx = (
+                            d_tile_idx * self.reducer_d_tile
+                            + tidx
+                            + j * self.threads_per_warp * self.num_compute_warps
+                        )
+                        rAccO[j] += gAccO[i, element_idx] * smem_lse_scale[i]
+            rO.store(rAccO.load().to(self.o_dtype))
+            for j in cutlass.range_constexpr(elements_per_thread):
+                if cutlass.const_expr(self.prefetch_splits):
+                    element_idx = tidx * 4 + j
+                else:
                     element_idx = (
                         d_tile_idx * self.reducer_d_tile
                         + tidx
                         + j * self.threads_per_warp * self.num_compute_warps
                     )
-                    rAccO[j] += gAccO[i, element_idx] * smem_lse_scale[i]
-            rO.store(rAccO.load().to(self.o_dtype))
-            for j in cutlass.range_constexpr(elements_per_thread):
-                element_idx = (
-                    d_tile_idx * self.reducer_d_tile
-                    + tidx
-                    + j * self.threads_per_warp * self.num_compute_warps
-                )
                 if cutlass.const_expr(self.is_var_q):
                     mO[head_idx, element_idx, q_begin + bidy] = rO[j]
                 else:
@@ -3765,6 +3782,16 @@ def _vector_load(dtype, size, args, op, constraints, loc, ip) -> list:
 
 
 @dsl_user_op
+def ldg_f32x4_if(addr, pred, *, loc=None, ip=None) -> list[Float32]:
+    op = (
+        "{ .reg .pred p; setp.ne.b32 p, $5, 0; "
+        "mov.b32 $0, 0; mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0; "
+        "@p ld.global.cg.v4.f32 {$0, $1, $2, $3}, [$4]; }"
+    )
+    return _vector_load(Float32, 4, [Int64(addr), Int32(pred)], op, "=f,=f,=f,=f,l,r", loc, ip)
+
+
+@dsl_user_op
 def ldg_cg(addr, *, loc=None, ip=None) -> Int32:
     return _i32("ld.global.cg.b32 $0, [$1];", [Int64(addr)], "l", loc, ip)
 
@@ -4006,7 +4033,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         shared_list_early: bool, split_combine: bool, split_combine_tmem: bool,
         sc_lean: bool, sc_defer: bool,
         sc_helpers: bool, sc_helper_group: int, sc_compact: bool, sc_single: bool, sc_vec: int,
-        sc_pair: bool,
+        sc_pair: bool, table_rows: int, cache_counts: bool, prefetch_splits: int,
     ) -> None:  # fmt: skip
         assert kv_stages in (4, 5)
         super().__init__(
@@ -4059,6 +4086,9 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         self.sc_lean, self.sc_defer, self.sc_compact = sc_lean, sc_defer, sc_compact
         self.sc_slot_heads = 64 if sc_defer and pair_rows else 128
         self.sc_helpers, self.sc_helper_group = sc_helpers, sc_helper_group
+        self.prefetch_splits = prefetch_splits
+        self.cache_counts = cache_counts
+        self.table_rows = table_rows
         self.sc_single, self.sc_vec, self.sc_pair = sc_single, sc_vec, sc_pair
 
     @cute.jit
@@ -4446,6 +4476,8 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
 
     @cute.jit
     def _unit_total(self, rows: SimpleNamespace, row: Int32) -> Int32:
+        if cutlass.const_expr(self.cache_counts):
+            return cute.arch.shuffle_sync(rows.counts, row // self.max_active_clusters)
         if cutlass.const_expr(self.sc_helpers):
             return rows.total
         return self._row_total(rows, row)
@@ -4455,6 +4487,11 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         """Publish padded lengths for the reducer and return the live tile range."""
         if cutlass.const_expr(self.sc_helpers):
             return self._split_range(self._tile_count(rows.total), coord[3], split_kv)
+        if cutlass.const_expr(self.cache_counts):
+            return Int32(0), self._tile_count(self._unit_total(rows, coord[2]))
+        if cutlass.const_expr(self.sk_kept):
+            # The scheduler already partitioned the exact (padded) tile counts.
+            return sched.off, sched.take()
         row = coord[2]
         n = Int32(0)
         if cute.arch.lane_idx() == 0:
@@ -4568,7 +4605,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
     def _row_table(self, mCtxLens: cute.Tensor) -> SimpleNamespace:
         """Load all lengths before computing tile counts to hide global memory latency."""
         lane, batch = cute.arch.lane_idx(), mCtxLens.shape[0]
-        r = self.SK_TABLE_LANE_ROWS
+        r = self.table_rows
         lens = [mCtxLens[cutlass.min(r * lane + j, batch - 1)] for j in range(r)]
         return self._tile_table([self._plan_tiles(x) for x in lens], batch)
 
@@ -4577,9 +4614,9 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
         """Count actual tiles and find the longest row to bound the size of each share."""
         lane = cute.arch.lane_idx()
         batch = rows.lens.shape[0]
-        r = self.SK_TABLE_LANE_ROWS
+        r = self.table_rows
         # Issue all reads before consuming them to overlap the L2 accesses.
-        counts = [self._row_total(rows, (r * lane + j) % batch) for j in range(r)]
+        counts = [self._row_total(rows, cutlass.min(r * lane + j, batch - 1)) for j in range(r)]
         tiles = [self._tile_count(count) for count in counts]
         table = self._tile_table(tiles, batch)
         most = Int32(1)
@@ -4594,7 +4631,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
     def _tile_table(self, tiles, batch) -> SimpleNamespace:
         """Prefix-sum the tile counts across lanes, with a contiguous run of rows per lane."""
         lane = cute.arch.lane_idx()
-        r = self.SK_TABLE_LANE_ROWS
+        r = self.table_rows
         ns = [tiles[j] * Int32(r * lane + j < batch) for j in range(r)]
         own = Int32(0)
         for j in cutlass.range_constexpr(r):
@@ -4624,7 +4661,7 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
             (row, start0, p0) = self._row_at(mCtxLens, x)
         else:
             lane = cute.arch.lane_idx()
-            r = self.SK_TABLE_LANE_ROWS
+            r = self.table_rows
             hit = cute.arch.vote_ballot_sync(
                 table.sum > 0 and table.base <= x and (x < table.base + table.sum)
             )
@@ -5696,6 +5733,15 @@ class VarlenSparseMlaDecodeFP8(_VarlenSparseMlaBaseFP8):
                         rows.sk_pre[8 + i] = pre[i]
             cute.arch.barrier()
 
+        if cutlass.const_expr(self.cache_counts):
+            # A whole-row cluster advances by one grid width. Each warp can fetch
+            # its counts in one instruction, one lane per successive row.
+            r = bidx // 2 + cute.arch.lane_idx() * self.max_active_clusters
+            counts = Int32(0)
+            if r < rows.lens.shape[0]:
+                counts = self._row_total(rows, r)
+            rows = SimpleNamespace(**vars(rows), counts=counts)
+
         # All roles walk the same tiles, each advancing its own pipeline state.
         if warp_idx == self.load_tma_k_warp_id:
             cute.arch.setmaxregister_decrease(self.other_reg_num)
@@ -6104,7 +6150,13 @@ class VarlenSparseMlaDecodeRunner:
             "P up to 2 ** (p_exp_offset + rescale_threshold) must fit FP8"
         )
         fits_wave = ta * split_kv <= max_clusters
-        can_combine = combine_heads and fits_wave and 1 < split_kv <= kernel_cls.SC_MAX_SPLITS
+        # Preserve the 48-head split boundaries. With two splits, each keeps
+        # one output tile in TMEM. Eight splits use parallel FP32 loads.
+        narrow = ha == 48 and rows_per_request == 1 and not split_combine_defer
+        merge_48 = narrow and split_kv == 2
+        can_combine = (
+            (combine_heads or merge_48) and fits_wave and 1 < split_kv <= kernel_cls.SC_MAX_SPLITS
+        )
         split_combine = can_combine and (split_combine is None or bool(split_combine))
         tmem = split_combine and split_kv == 2 and _enabled(split_combine_tmem, "SC_TMEM")
         lean = split_combine and _enabled(split_combine_lean, "SC_LEAN")
@@ -6198,6 +6250,11 @@ class VarlenSparseMlaDecodeRunner:
             sc_lean=lean, sc_defer=defer, sc_compact=compact,
             sc_helpers=helpers, sc_helper_group=sc_helper_group,
             sc_single=sc_single, sc_vec=sc_vec, sc_pair=sc_pair,
+            prefetch_splits=8 if narrow and auto_splits and split_kv == 8 else 0,
+            table_rows=8 if sk_kept and ta <= 256 else kernel_cls.SK_TABLE_LANE_ROWS,
+            cache_counts=(
+                not stream_k and split_kv == 1 and max_clusters < ta <= 32 * max_clusters
+            ),
         )  # fmt: skip
         cls.switches = config
 
