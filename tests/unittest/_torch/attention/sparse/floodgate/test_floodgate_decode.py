@@ -1765,8 +1765,8 @@ def test_floodgate_48h_reduction(rows: int, splits: int, monkeypatch: pytest.Mon
     device = torch.device("cuda:0")
     cap, heads = 8192, 48
     inp = _make_decode_inputs(rows, 1, 4096, heads, 32, device=device)
-    if runner.cta_pairs() < 76:
-        pytest.skip("Requires 76 resident CTA pairs")
+    if runner.cta_pairs() < 64:
+        pytest.skip("Requires 64 resident CTA pairs")
     lists, states = runner.scratch(rows, cap, device)
     lists.fill_(-1)
     lists[:, :4096] = torch.arange(rows * 4096, device=device).view(rows, 4096)
@@ -1798,7 +1798,7 @@ def test_floodgate_48h_reduction(rows: int, splits: int, monkeypatch: pytest.Mon
             attend_epoch=epoch,
             attend_q_early=epoch == 0,
             pdl=True,
-            max_clusters=76,
+            max_clusters=64,
             split_kv=None if optimized else splits,
             split_combine=None if optimized else False,
         )

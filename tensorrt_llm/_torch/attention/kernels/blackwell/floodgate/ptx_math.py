@@ -6,10 +6,11 @@ the Floodgate Blackwell decode kernels."""
 from typing import Tuple
 
 import cutlass
-from cutlass import Float16, Float32, Int32, Int64
+from cutlass import Float16, Float32, Int32
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
 from cutlass.cutlass_dsl import dsl_user_op
+
 
 @dsl_user_op
 def pack_f16x2(

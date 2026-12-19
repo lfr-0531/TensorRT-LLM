@@ -26,7 +26,10 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import functools
 import math
+import os
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Optional, Tuple, Type
 
@@ -37,11 +40,13 @@ import cutlass.cute.nvgpu.cpasync as cpasync
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass._mlir.dialects import nvvm
+import torch
+from cutlass import Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.arch import Arch
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.nvgpu.tcgen05 import OperandMajorMode
-from cutlass.cutlass_dsl import BaseDSL
+from cutlass.cutlass_dsl import BaseDSL, dsl_user_op, if_generate
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from ..mla.mla_helpers import (
@@ -50,7 +55,6 @@ from ..mla.mla_helpers import (
     MLAStaticTileScheduler,
     MLAStaticTileSchedulerParams,
     WorkTileInfo,
-    ceil_div,
     compute_q_tile_layout,
     create_mla_static_tile_scheduler,
     create_mla_static_tile_scheduler_params,
@@ -58,6 +62,7 @@ from ..mla.mla_helpers import (
 )
 from .cp_async import (
     bulk_copy_s2s,
+    bulk_prefetch_l2,
     cp_async_16_zfill,
     map_shared_rank,
     st_async_v1_f32,
@@ -790,7 +795,6 @@ class _VarlenSparseMlaBaseFP8:
         cta_v = common_params.blk_coord[0] % 2
         peer = cute.arch.block_idx_in_cluster() ^ 1
         blk_bytes = (self.mma_qk_tiler[1] // 2) * self.mma_qk_tiler[2]
-        kt0 = k_tile_count
         while k_tile_count > 0:
             load_k_pipeline.sync_object_full.wait(k_full_state.index, k_full_state.phase)
             pass
@@ -2384,8 +2388,6 @@ class _VarlenSparseMlaBaseFP8:
             keep_words = self._pair_keep_words(common_params, k_index)
         if cutlass.const_expr(not s_landed):
             softmax_params.mma_s_pipeline.consumer_wait(mma_s_consumer_state)
-        lead_warp = common_params.tidx % (self.num_compute_warps * self.threads_per_warp) == 0
-        pass
 
         # load S from tmem
         tStS_shape = softmax_params.tiled_mma_qk.partition_shape_C(
@@ -3714,36 +3716,6 @@ class _VarlenSparseMlaBaseFP8:
 
 
 # --- Variable-length sparse MLA decode specialization ---
-import functools
-import math
-import os
-from collections.abc import Callable
-from types import SimpleNamespace
-from typing import Optional
-
-import cuda.bindings.driver as cuda
-import cutlass
-import cutlass.cute as cute
-import cutlass.cute.nvgpu.cpasync as cpasync
-import cutlass.pipeline as pipeline
-import cutlass.utils as utils
-import cutlass.utils.blackwell_helpers as sm100_utils
-import torch
-from cutlass import Float32, Int32, Int64
-from cutlass._mlir.dialects import llvm
-from cutlass.cute.nvgpu import tcgen05
-from cutlass.cute.nvgpu.tcgen05 import OperandMajorMode
-from cutlass.cutlass_dsl import dsl_user_op, if_generate
-from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-
-from ..mla.mla_helpers import (
-    LOG2_E,
-    MLAStaticTileSchedulerParams,
-    WorkTileInfo,
-    create_mla_static_tile_scheduler,
-)
-from .cp_async import bulk_prefetch_l2, cp_async_16_zfill, st_global_v8_b32
-from .umma_issue import umma_2cta_f8
 
 __all__ = ["VarlenSparseMlaDecodeRunner"]
 

@@ -3366,30 +3366,8 @@ class _V2Scan:
         """After the dependency wait, rotate and quantize Q/K and append the latent KV rows."""
         heads = self.cfg.num_heads
         row_bytes = self.latent_dim + self.rope_dim
-        lat_vecs = self.latent_dim // 8
         nr = rope.tokens * (heads * self.rope_dim + row_bytes) // 8
-        nl = rope.tokens * heads * lat_vecs
-        t = rope.base + k
-        stride = rope.stride
-        ws = [ld_v4_if(self._rope_src(rope, it), Int32(it.j < nr)) for it in prep]
-        if cutlass.const_expr(False):
-            lw = self._rope_latent_loads(rope, t, stride, nl)
-        if cutlass.const_expr(False):
-            for b in cutlass.range_constexpr(self.ROPE_PREP):
-                self._rope_store(scan, rope, prep[b], ws[b], nr)
-            jr = t + self.ROPE_PREP * stride
-            while jr < nr:
-                it = self._rope_vec(scan, rope, jr, nr)
-                self._rope_store(scan, rope, it, ld_global_v4(self._rope_src(rope, it)), nr)
-                jr = jr + stride
-        if cutlass.const_expr(False):
-            self._rope_latent_stores(rope, t, stride, nl, lw)
-            i = t + self.ROPE_BATCH * stride
-            while i < nl:
-                self._rope_latent_stores(
-                    rope, i, stride, nl, self._rope_latent_loads(rope, i, stride, nl)
-                )
-                i = i + self.ROPE_BATCH * stride
+        _ = [ld_v4_if(self._rope_src(rope, it), Int32(it.j < nr)) for it in prep]
         self._rope_done(scan, k)
 
     @cute.jit

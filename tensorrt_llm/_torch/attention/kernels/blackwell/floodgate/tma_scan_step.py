@@ -3,11 +3,10 @@
 """A scan step's index-K page and key-scale TMA loads as one PTX block (SM100).
 
 ``cute.copy`` with a TMA atom wraps every load in its own elected branch (ELECT, VOTE, branch,
-descriptor address load, operand broadcasts): K3's scan loader spends ~107 instructions per pair
-step on four loads, and its loop, not the HBM, sets the scan's rate per CTA pair (ncu, job
-1184001). Here one elected thread issues all of a step's loads back to back. The TMA instruction
-takes uniform operands, so the loads cannot be spread over lanes of one warp: per-lane operands
-make the compiler issue them one lane at a time.
+descriptor address load, operand broadcasts), inflating loader loop instructions per pair step.
+Here one elected thread issues all of a step's loads back to back. The TMA instruction takes
+uniform operands, so the loads cannot be spread over lanes of one warp: per-lane operands make
+the compiler issue them one lane at a time.
 """
 
 from typing import Sequence
