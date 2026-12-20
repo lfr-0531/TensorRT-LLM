@@ -54,6 +54,13 @@ __all__ = ["FloodgateScanFP4Runner"]
 class _ScanFP4Config(fp8._ScanConfig):
     sf_format: Literal["mxfp4", "nvfp4"]
     parallel_gates: bool
+    four_gates: bool
+
+
+@dsl_user_op
+def _round_pair(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Int32:
+    """Round both scores to FP16, saturating overflow and preserving NaNs."""
+    return fp8._i32("cvt.rn.satfinite.f16x2.f32 $0, $2, $1;", [lo, hi], "f,f", loc, ip)
 
 
 @dsl_user_op
@@ -80,11 +87,32 @@ class _V2ScanFP4(fp8._V2Scan):
         # At N=256 one FP32 accumulator occupies half of TMEM. Split
         # the MMA into two N=128 instructions to keep three stages in flight.
         self.parts = 2 if self.scan_n == 256 else 1
+        # The separate local loop keeps global score addressing out of each
+        # slice. Building the plan or converting weights needs extra registers.
+        self.split_local = (
+            config.batch_q4
+            and self.parts == 2
+            and not config.pair_rows
+            and config.scan_plan_given
+            and config.weight_dtype == torch.float32
+        )
         self.mma_cols = self.scan_n // self.parts
         self.mma_shape = (2 * self.scan_tile, self.mma_cols, self.index_dim)
         self.padded_n = (self.scan_n + 127) // 128 * 128
         self._setup_list_storage()
         self.parallel_gates = config.parallel_gates and config.warp_gate
+        self.four_gates = self.split_local and self.parallel_gates and config.four_gates
+        self.sparse_local = (
+            self.split_local
+            and config.locality_gates
+            and config.wide_list
+            and config.scan_groups == 3
+        )
+        # A chunk spans a whole number of turns for either two or three groups.
+        self.sample_chunk_steps = 48 if self.sparse_local else 36
+        # These schedules issue a gate item even on CTAs that own no gate.
+        self.fence_before_gate = self.split_local and (config.locality_gates or self.parallel_gates)
+        self.early_short_fence = self.private_short and (not config.list_window or config.wide_list)
         # Wide, streaming single-query scans can move list padding to the Q
         # scale warp when each CTA has at most one gate to select.
         self.loader_pad = config.batch_q4 or (
@@ -96,6 +124,8 @@ class _V2ScanFP4(fp8._V2Scan):
             and not self.parallel_gates
         )
         self.single_query = config.single_scan and config.scan_qn == 1
+        if self.single_query:
+            self.scan_item_slots = 1
 
     @cute.jit
     def __call__(
@@ -496,7 +526,10 @@ class _V2ScanFP4(fp8._V2Scan):
                 if warp_idx == self.descriptor_warp_id or warp_idx == self.tmem_warp_id:
                     self._emit_direct_rows(scan, bidx, tidx % 64, 64)
             if warp_idx == self.scan_load_warp_id:
-                self.scan_load(scan)
+                if cutlass.const_expr(self.single_query):
+                    self._load_single(scan)
+                else:
+                    self.scan_load(scan)
             if warp_idx == self.scan_mma_warp_id:
                 self.scan_mma(scan, tmem.retrieve_ptr(Float32))
             if group < self.cfg.scan_groups:
@@ -512,6 +545,60 @@ class _V2ScanFP4(fp8._V2Scan):
                 ptr = tmem.retrieve_ptr(Float32)
                 tmem.relinquish_alloc_permit()
                 tmem.free(ptr)
+
+    @cute.jit
+    def _load_single(self, scan: SimpleNamespace) -> None:
+        """Load the only query once. Page-ID chunks share the same weight and query slot."""
+        if cutlass.const_expr(self.cfg.pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.cfg.scan_evict_first):
+            scan = SimpleNamespace(**vars(scan), l2_policy=self._scan_l2_policy(scan))
+        gIQ = cute.local_tile(
+            scan.mIdxQ, cute.slice_(self.scan_mma_tiler, (0, None, None)), (None, None, None)
+        )
+        tCgB = scan.tiled_mma.get_slice(scan.cta).partition_B(gIQ)
+        (tIQs, tIQg) = cpasync.tma_partition(
+            scan.tma_atom_iq,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(scan.sIQ, 0, 3),
+            cute.group_modes(tCgB, 0, 3),
+        )
+        tIQg = tIQg[None, 0, None, None]
+        gIW = cute.local_tile(scan.mIdxW, (self.scan_n,), coord=(None, None))
+        (tIWs, tIWg) = cpasync.tma_partition(
+            scan.tma_atom_iw,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(scan.sIW, 0, 1),
+            cute.group_modes(gIW, 0, 1),
+        )
+        if scan.p0 < scan.p1:
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(scan.q_full, self.scan_q_bytes, scan.leader)
+                cute.arch.mbarrier_arrive_and_expect_tx(scan.w_full, self.scan_w_bytes)
+            cute.copy(scan.tma_atom_iq, tIQg[None, 0, 0], tIQs[None, 0], tma_bar_ptr=scan.q_full)
+            cute.copy(scan.tma_atom_iw, tIWg[None, 0, 0], tIWs[None, 0], tma_bar_ptr=scan.w_full)
+            ring = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self.cfg.scan_ring_stages
+            )
+            scales = cute.make_tensor(
+                scan.sIS.iterator,
+                cute.make_layout(
+                    (self.cfg.page_size, self.idx_pages_per_tile, self.scan_sc_stages)
+                ),
+            )
+            blk0, blk1 = scan.first_blocks
+            length = cute.arch.shuffle_sync(scan.lens0, 0)
+            for first in cutlass.range(0, scan.p1 - scan.p0, self.cfg.chunk_steps, unroll=1):
+                count = cutlass.min(scan.p1 - scan.p0 - first, self.cfg.chunk_steps)
+                if cutlass.const_expr(not self.cfg.scan_plan_given) or first > 0:
+                    blk0, blk1 = self._item_blocks(scan, Int32(0), scan.off0 + first, length)
+                for j in cutlass.range(count, unroll=1):
+                    ring, _ = self._issue_scan_step(
+                        scan, ring, None, j, blk0, blk1, None, None, None, scales
+                    )
 
     @cute.jit
     def _issue_scan_step(self, scan, ring, sc_ring, j, blk_reg, blk_reg2, tIKg, tIKs, tISg, tISs):
@@ -600,6 +687,13 @@ class _V2ScanFP4(fp8._V2Scan):
     @cute.jit
     def _stage_q_scales(self, scan: SimpleNamespace) -> None:
         """Overlap the first scale load with Q and weight TMA."""
+        if cutlass.const_expr(self.single_query):
+            # The single Q slot is never reused, so the MMA warp only needs Q and scales.
+            if scan.p0 < scan.p1:
+                self._write_q_scales(scan, Int32(0), Int32(0))
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive(scan.q_full, scan.leader)
+            return
         slot = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.scan_item_slots
         )
@@ -706,17 +800,27 @@ class _V2ScanFP4(fp8._V2Scan):
             )
             done = Int32(0)
             while done == 0:
-                cute.arch.mbarrier_wait(scan.w_full + slot.index, slot.phase)
-                kind = scan.sItem[4, slot.index]
+                if cutlass.const_expr(self.single_query):
+                    done = Int32(1)
+                    count = scan.p1 - scan.p0
+                    kind = Int32(self.ITEM_MAIN)
+                    if count == 0:
+                        kind = Int32(self.ITEM_CLOSE)
+                else:
+                    cute.arch.mbarrier_wait(scan.w_full + slot.index, slot.phase)
+                    kind = scan.sItem[4, slot.index]
+                    count = Int32(0)
                 if kind == self.ITEM_CLOSE:
                     done = Int32(1)
                 else:
                     cute.arch.mbarrier_wait(scan.q_full + slot.index, slot.phase)
                     if kind == self.ITEM_MAIN:
+                        if cutlass.const_expr(not self.single_query):
+                            count = scan.sItem[2, slot.index]
                         ptr = scan.sIQScale + slot.index * (self.sf_words * self.padded_n)
                         for i in cutlass.range_constexpr(self.parts):
                             self._copy_scales(ptr + i * self.sf_words * 128, sb, sfb[i])
-                        for _ in cutlass.range(scan.sItem[2, slot.index], unroll=1):
+                        for _ in cutlass.range(count, unroll=1):
                             cute.arch.mbarrier_wait(scan.ring_full + ring.index, ring.phase)
                             self._copy_scales(
                                 scan.sIS.iterator + ring.index * self.scan_tile, sa, sfa
@@ -751,11 +855,12 @@ class _V2ScanFP4(fp8._V2Scan):
                                 ready.advance()
                                 acc.advance()
                             ring.advance()
-                    with cute.arch.elect_one():
-                        tcgen05.commit(
-                            scan.q_empty + slot.index, scan.pair_mask, tcgen05.CtaGroup.TWO
-                        )
-                    slot.advance()
+                    if cutlass.const_expr(not self.single_query):
+                        with cute.arch.elect_one():
+                            tcgen05.commit(
+                                scan.q_empty + slot.index, scan.pair_mask, tcgen05.CtaGroup.TWO
+                            )
+                        slot.advance()
 
     @cute.jit
     def _emit_direct_rows(
@@ -863,6 +968,69 @@ class _V2ScanFP4(fp8._V2Scan):
         return islot
 
     @cute.jit
+    def _four_gates(self, scan: SimpleNamespace, group: Int32) -> None:
+        """Use three warps per gate to select all four queries in the same CTA."""
+        wid = group * 4 + cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
+        lane = cute.arch.lane_idx()
+        q = wid // 3
+        warp = wid % 3
+        # Gates use private barriers 2–5 until the list rendezvous on barrier 8.
+        bar = q + 2
+        hist = scan.hist_base + q * 1024
+        sHist = scan.sHist
+        # Each gate uses 256 private bins. The high byte lives beyond all four histograms.
+        high = 1024 + q
+        for item in cutlass.range(
+            2 * scan.cluster + scan.cta, scan.srows, 2 * scan.clusters, unroll=1
+        ):
+            row = 4 * item + q
+            full = self._scan_len(scan.mCtxLens, item)
+            length = self._row_len(scan.mCtxLens, row)
+            rank = self._gate_rank(length)
+            if rank > 0:
+                state = self._state_addr(scan.states_base, row)
+                n = self._n_samples(length)
+                groups = (n + 255) // 256
+                if warp == 0:
+                    # The selector can start before all sample stores retire.
+                    selector = fp8._V2Scan(self.cfg)
+                    selector.early_list = True
+                    bins = selector._hist_when_full(state + 128, n)
+                    hi, need = self._warp_select(bins, rank)
+                    if lane == 0:
+                        sHist[high] = hi
+                    for j in cutlass.range_constexpr(8):
+                        sHist[q * 256 + j * 32 + lane] = Int32(0)
+                    cute.arch.barrier(barrier_id=bar, number_of_threads=96)
+                    cute.arch.barrier(barrier_id=bar, number_of_threads=96)
+                    lo, _ = self._select_byte(hist, need, shared=True)
+                    if lane == 0:
+                        h = self._gate_bits(hi, lo)
+                        fp8.st_global_i32(state + 16, h)
+                        fp8.st_relaxed_gpu(state + 12, Int32(65536) | h)
+                else:
+                    if lane == 0:
+                        while fp8.ld_acquire_gpu(state + 8) < 8 * self._n_steps(full):
+                            fp8.nanosleep(Int32(64))
+                    cute.arch.sync_warp()
+                    addr = scan.scores_base + Int64(row) * scan.scores_stride * 2
+                    member = warp - 1
+                    s0, ptr0 = self._sample_group(addr, n, member)
+                    s1, ptr1 = self._sample_group(addr, n, member + 2)
+                    # Two readers alternate 256-sample groups with two loads in flight.
+                    words = tuple(fp8.ldg_cg_v4_if(ptr0, Int32(member < groups)))
+                    next_words = tuple(fp8.ldg_cg_v4_if(ptr1, Int32(member + 2 < groups)))
+                    cute.arch.barrier(barrier_id=bar, number_of_threads=96)
+                    hb = sHist[high]
+                    for g in cutlass.range(member, groups, 2, unroll=1):
+                        s2, ptr = self._sample_group(addr, n, g + 4)
+                        prefetched = tuple(fp8.ldg_cg_v4_if(ptr, Int32(g + 4 < groups)))
+                        self._count_low_bytes(hist, Int32(0), list(words), s0, n, hb)
+                        words, next_words = next_words, prefetched
+                        s0, s1 = s1, s2
+                    cute.arch.barrier(barrier_id=bar, number_of_threads=96)
+
+    @cute.jit
     def _parallel_gates(self, scan: SimpleNamespace, group: Int32) -> None:
         # With warp_gate, each group uses only bins [0, 256) and result words
         # [1024, 1026) relative to its own base. Offsetting by 256 words keeps
@@ -888,6 +1056,8 @@ class _V2ScanFP4(fp8._V2Scan):
                 # Barriers 2–4 are private to these groups. The list pass
                 # reunites all groups on barrier 8 before reusing the bins.
                 selector.gate_barrier_id = 2 + group
+                if cutlass.const_expr(self.split_local):
+                    selector.early_list = True
                 selector._scan_gate(view, row, Int32(0), rank, self._n_steps(full), length)
 
     @cute.jit
@@ -897,6 +1067,8 @@ class _V2ScanFP4(fp8._V2Scan):
             pipeline.PipelineUserType.Consumer, self.scan_item_slots
         )
         item = scan.sItem
+        pending = Int32(0)
+        pending_row, pending_steps = Int32(0), Int32(0)
         steps = Int32(0)
         phase = Int32(0)
         done = Int32(0)
@@ -922,22 +1094,41 @@ class _V2ScanFP4(fp8._V2Scan):
                     scan.hist_base + 4 * self.SHORT_PAGES,
                 )
         if cutlass.const_expr(self.single_query):
-            # The only main item spans the entire slice. Issue it before reading
-            # side descriptors so scoring can start as soon as weights arrive.
+            # The sole item spans the whole slice. Even an empty first
+            # cluster owns the central gate when other clusters have work.
             if scan.p0 < scan.p1:
-                count = scan.p1 - scan.p0
-                length = cute.arch.shuffle_sync(scan.lens0, 0)
+                single_count = scan.p1 - scan.p0
+                single_length = cute.arch.shuffle_sync(scan.lens0, 0)
                 cute.arch.mbarrier_wait(scan.w_full + slot.index, slot.phase)
-                for j in cutlass.range(group, count, self.cfg.scan_groups, unroll=1):
+                for j in cutlass.range(group, single_count, self.cfg.scan_groups, unroll=1):
                     self._score_tile(
-                        scan, scan.off0 + j, j, Int32(0), length, slot.index, group, phase
+                        scan, scan.off0 + j, j, Int32(0), single_length, slot.index, group, phase
                     )
-                self._count_scored(scan, group, Int32(0), count, Int32(0))
-                fp8.fence_acq_rel_cluster()
-                cute.arch.sync_warp()
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive(scan.w_empty + slot.index)
-                slot.advance()
+                cute.arch.barrier(
+                    barrier_id=self.gate_barrier_id, number_of_threads=128 * self.cfg.scan_groups
+                )
+                # Order the scored count and drain cluster writes with one fence.
+                fp8.fence_gpu()
+                if group == 0 and scan.local_tidx == 0:
+                    fp8.red_add_global(
+                        self._state_addr(scan.states_base, Int32(0)) + 8, 4 * single_count
+                    )
+            single_length = cute.arch.shuffle_sync(scan.lens0, 0)
+            if scan.cluster == 0 and scan.cta == 0:
+                single_rank = self._gate_rank(single_length)
+                if single_rank > 0:
+                    self._scan_gate(
+                        scan,
+                        Int32(0),
+                        group,
+                        single_rank,
+                        self._n_steps(single_length),
+                        single_length,
+                    )
+            for start in cutlass.range(0, scan.p1 - scan.p0, self.list_stash_tiles, unroll=1):
+                single_count = cutlass.min(scan.p1 - scan.p0 - start, self.list_stash_tiles)
+                self._scan_list_slice(scan, Int32(0), scan.off0 + start, single_count, start, group)
+            return
         while done == 0:
             cute.arch.mbarrier_wait(scan.w_full + slot.index, slot.phase)
             kind = item[4, slot.index]
@@ -948,7 +1139,7 @@ class _V2ScanFP4(fp8._V2Scan):
             if kind == self.ITEM_CLOSE:
                 done = Int32(1)
             else:
-                if kind == self.ITEM_MAIN and cutlass.const_expr(not self.single_query):
+                if kind == self.ITEM_MAIN:
                     if cutlass.const_expr(self.cfg.scan_qn == 4):
                         if cutlass.const_expr(not self.cfg.batch_q4):
                             thread = (2 * group + scan.cta) * 128 + scan.local_tidx
@@ -962,42 +1153,145 @@ class _V2ScanFP4(fp8._V2Scan):
                         j0 = (
                             group - steps % self.cfg.scan_groups + self.cfg.scan_groups
                         ) % self.cfg.scan_groups
-                    for j in cutlass.range(j0, count * self.parts, self.cfg.scan_groups, unroll=1):
-                        self._score_tile(
-                            scan,
-                            begin + j // self.parts,
-                            steps * self.parts + j,
-                            row,
-                            length,
-                            slot.index,
-                            group,
-                            phase,
-                        )
-                        if cutlass.const_expr(self.cfg.pipeline_q4):
-                            phase ^= 1
-                    if cutlass.const_expr(self.cfg.batch_q4):
-                        if scan.use_local:
+                    if cutlass.const_expr(self.split_local) and scan.use_local:
+                        # Bound the sample backlog before gate selection begins.
+                        for lo in cutlass.range(0, count, self.sample_chunk_steps, unroll=1):
+                            hi = cutlass.min(lo + self.sample_chunk_steps, count)
+                            for j in cutlass.range(
+                                lo * self.parts + j0,
+                                hi * self.parts,
+                                self.cfg.scan_groups,
+                                unroll=1,
+                            ):
+                                self._score_tile(
+                                    scan,
+                                    Int32(0),
+                                    steps * self.parts + j,
+                                    row,
+                                    length,
+                                    slot.index,
+                                    group,
+                                    phase,
+                                    local_only=True,
+                                )
+                                phase ^= 1
                             self._publish_local_samples(
-                                scan, group, row, length, begin, steps, count
+                                scan, group, row, length, begin + lo, steps + lo, hi - lo
                             )
+                    else:
+                        for j in cutlass.range(
+                            j0, count * self.parts, self.cfg.scan_groups, unroll=1
+                        ):
+                            self._score_tile(
+                                scan,
+                                begin + j // self.parts,
+                                steps * self.parts + j,
+                                row,
+                                length,
+                                slot.index,
+                                group,
+                                phase,
+                            )
+                            if cutlass.const_expr(self.cfg.pipeline_q4):
+                                phase ^= 1
+                        if cutlass.const_expr(self.cfg.batch_q4 and not self.split_local):
+                            if scan.use_local:
+                                self._publish_local_samples(
+                                    scan, group, row, length, begin, steps, count
+                                )
                     if cutlass.const_expr(self.loader_pad):
                         # Match the loader's phase before any gate can admit list writers.
                         cute.arch.mbarrier_wait(scan.padded + slot.index, slot.phase)
-                    self._count_scored(scan, group, row, count, Int32(0))
+                    if cutlass.const_expr(
+                        self.sparse_local or (self.split_local and self.parallel_gates)
+                    ):
+                        # Four lanes record the counts of one query quartet. The final
+                        # scoring warp can release eight quartets together because all
+                        # scoring items precede the gate and list phases.
+                        lane = cute.arch.lane_idx()
+                        writer = group == 2 and scan.local_tidx // 32 == 3
+                        if writer and lane // 4 == pending:
+                            pending_row = row * 4 + lane % 4
+                            pending_steps = count * 4
+                        pending += 1
+                        if pending == 8 or steps + count == scan.p1 - scan.p0:
+                            cute.arch.barrier(
+                                barrier_id=self.gate_barrier_id, number_of_threads=384
+                            )
+                            if writer and lane < 4 * pending:
+                                fp8.red_add_release_global(
+                                    self._state_addr(scan.states_base, pending_row) + 8,
+                                    pending_steps,
+                                )
+                            pending = Int32(0)
+                    else:
+                        self._count_scored(scan, group, row, count, Int32(0))
                     steps += count
+                    if cutlass.const_expr(self.early_short_fence):
+                        # The private list storage does not reuse the K ring.
+                        if scan.short[0] and steps == scan.p1 - scan.p0:
+                            fp8.fence_acq_rel_cluster()
                 elif kind == self.ITEM_GATE:
-                    if cutlass.const_expr(self.parallel_gates):
+                    if cutlass.const_expr(self.fence_before_gate):
+                        fp8.fence_acq_rel_cluster()
+                    if cutlass.const_expr(self.four_gates):
+                        self._four_gates(scan, group)
+                    elif cutlass.const_expr(self.parallel_gates):
                         self._parallel_gates(scan, group)
                     elif row >= 0:
-                        self._scan_gate(scan, row, group, begin, count, length)
+                        if cutlass.const_expr(self.split_local and self.cfg.locality_gates):
+                            # Warp zero can poll the growing histogram while
+                            # the other warps wait for the scored count.
+                            selector = fp8._V2Scan(self.cfg)
+                            selector.early_list = True
+                            selector._scan_gate(scan, row, group, begin, count, length)
+                        else:
+                            self._scan_gate(scan, row, group, begin, count, length)
                 elif kind == self.ITEM_LIST:
-                    if cutlass.const_expr(not self.single_query):
+                    if cutlass.const_expr(self.early_short_fence):
+                        if not scan.short[0]:
+                            fp8.fence_acq_rel_cluster()
+                    elif cutlass.const_expr(not self.fence_before_gate):
                         fp8.fence_acq_rel_cluster()
                     self._scan_list_slice(scan, row, begin, count, length, group)
                 cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(scan.w_empty + slot.index)
                 slot.advance()
+
+    @cute.jit
+    def _list_bits(self, words: list[Int32], gate: Int32) -> Int32:
+        """Pack four pairs of FP16 comparison results into one byte."""
+        if cutlass.const_expr(self.split_local and self.cfg.wide_list):
+            # True is 0x3c00 in each half. Take distinct bits for neighboring
+            # keys, align the two nibbles, then fold the upper half onto the lower.
+            x = [fp8.hset2_ge(words[j], gate) for j in range(4)]
+            lo = x[0] & Int32(0x08000400) | x[1] & Int32(0x20001000)
+            hi = x[2] & Int32(0x08000400) | x[3] & Int32(0x20001000)
+            both = (lo >> 4) | hi
+            return ((both >> 16 | both) >> 6) & Int32(255)
+        return fp8._V2Scan._list_bits(self, words, gate)
+
+    @cute.jit
+    def _emit_bits(
+        self, list_addr: Int64, slot: Int32, first_id: Int32, bits: Int32, ab: Int32
+    ) -> None:
+        """Emit the first two hits without a loop when few keys meet the gate."""
+        if cutlass.const_expr(self.sparse_local):
+            for i in cutlass.range_constexpr(2):
+                e = fp8.bfind_u32(bits)
+                if bits != 0 and slot + i < self.list_cap:
+                    fp8.st_global_i32(list_addr + Int64(slot + i) * 4, first_id + e)
+                bits = bits & ~(Int32(1) << (e & Int32(7)))
+            slot += 2
+            while bits != 0:
+                e = fp8.bfind_u32(bits)
+                bits = bits ^ Int32(1) << e
+                if slot < self.list_cap:
+                    fp8.st_global_i32(list_addr + Int64(slot) * 4, first_id + e)
+                slot += 1
+        else:
+            fp8._V2Scan._emit_bits(self, list_addr, slot, first_id, bits, ab)
 
     @cute.jit
     def _publish_local_samples(
@@ -1039,6 +1333,7 @@ class _V2ScanFP4(fp8._V2Scan):
         wslot: Int32,
         group: Int32,
         phase: Int32,
+        local_only: cutlass.Constexpr = False,
     ) -> None:
         if cutlass.const_expr(self.cfg.pipeline_q4):
             # Each group reads one fixed accumulator slot for the whole scan.
@@ -1122,17 +1417,32 @@ class _V2ScanFP4(fp8._V2Scan):
                         (x, y), weights, (ps[j], ps[j + 1]), rnd="rn"
                     )
             score = (ps[0] + ps[1]) + (ps[2] + ps[3])
-            score = cutlass.max(cutlass.min(score, Float32(65504.0)), Float32(-65504.0))
-            bits = pack_f16x2(Float16(score), Float16(0.0))
-            if cutlass.const_expr(self.cfg.batch_q4):
-                packed.append(bits)
+            if cutlass.const_expr(self.split_local):
+                if cutlass.const_expr(qi == 0):
+                    first_score = score
+                else:
+                    pair = _round_pair(first_score, score)
+                    packed.extend([pair, pair >> 16])
             else:
-                self._store_score(
-                    scan, row, q, s // self.parts, addr, key, pos, length, bits, policy
-                )
+                score = cutlass.max(cutlass.min(score, Float32(65504.0)), Float32(-65504.0))
+                bits = pack_f16x2(Float16(score), Float16(0.0))
+                if cutlass.const_expr(self.cfg.batch_q4):
+                    packed.append(bits)
+                else:
+                    self._store_score(
+                        scan, row, q, s // self.parts, addr, key, pos, length, bits, policy
+                    )
         if cutlass.const_expr(self.cfg.batch_q4):
             local_step = s >> 1 if self.parts == 2 else s
-            self._store_part(scan, row, part, local_step, addr, key, pos, length, packed, policy)
+            if cutlass.const_expr(local_only):
+                # The two MMA slices own (Q0, Q2) and (Q1, Q3), respectively.
+                offset = (local_step * 4 + part) * self.scan_tile + key
+                fp8.st_shared_u16(scan.local_base + offset * 2, packed[0])
+                fp8.st_shared_u16(scan.local_base + offset * 2 + 4 * self.scan_tile, packed[1])
+            else:
+                self._store_part(
+                    scan, row, part, local_step, addr, key, pos, length, packed, policy
+                )
 
     @cute.jit
     def _store_part(
@@ -1415,7 +1725,10 @@ class FloodgateScanFP4Runner(fp8.FloodgateScanRunner):
         )
         unpaired_q4 = scan_qn == 4 and not pair_rows
         short_steps = 0
-        if rows_per_request == 1 and local_scores and t <= 32:
+        wide_list = t >= 128 and list_window and not pair_rows
+        # Private short lists can use the wide emitter with one central gate per CTA.
+        wide_short = wide_list and heads == 32 and plan_given and t <= 2 * clusters
+        if rows_per_request == 1 and local_scores and (t <= 32 or wide_short):
             short_steps = (
                 _V2ScanFP4.SHORT_LIST_MAX_STEPS if t == 1 else _V2ScanFP4.SHORT_LIST_CAPACITY
             )
@@ -1428,6 +1741,8 @@ class FloodgateScanFP4Runner(fp8.FloodgateScanRunner):
         config = _ScanFP4Config(
             sf_format=sf_format,
             parallel_gates=parallel_gates and t > 2 * clusters and scan_groups == 3,
+            # Beyond three queries per CTA, schedule all four gates together.
+            four_gates=t > 6 * clusters and plan_given,
             max_active_clusters=clusters,
             k_cap=k_cap,
             page_size=page,
@@ -1489,7 +1804,7 @@ class FloodgateScanFP4Runner(fp8.FloodgateScanRunner):
             list_gates=False,
             dist_gates=False,
             list_window=list_window,
-            wide_list=t >= 128 and list_window and not pair_rows,
+            wide_list=wide_list,
             pdl=pdl,
             fuse_rope=False,
             rope_latent=False,
