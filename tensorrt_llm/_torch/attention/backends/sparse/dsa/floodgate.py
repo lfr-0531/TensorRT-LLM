@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in FP8 decode for DeepSeek Sparse Attention on SM100 and SM103.
+"""Opt-in FP8 and MXFP4 decode for DeepSeek Sparse Attention on SM100 and SM103.
 
 The scan maps short rows directly. For longer rows it estimates a gate from
 sampled scores and emits global KV pool indices and counts. Sparse MLA consumes
@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import weakref
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -49,7 +50,7 @@ class _ScratchRing:
     lists: torch.Tensor
     states: torch.Tensor
     rows: int
-    next_index: int = 0
+    next_index: int = -1
 
 
 @dataclasses.dataclass
@@ -74,7 +75,7 @@ def _step_state(md: DSAtrtllmAttentionMetadata) -> SimpleNamespace:
 
 @dataclasses.dataclass
 class FloodgateSelection:
-    """Global row IDs and state shared by the FP8 scan and sparse MLA.
+    """Global row IDs and state shared by FP8/FP4 indexer scans and FP8 sparse MLA.
 
     Counts alias column zero of the INT32 state. A paired list occupies two
     contiguous rows, with its count stored on the even row.
@@ -180,10 +181,17 @@ def _wide_scan(md: DSAtrtllmAttentionMetadata, rows_per_request: int, index_head
     return int(lens[md.num_contexts : md.num_seqs].sum()) >= thresh
 
 
+def _uses_fp4(indexer: Indexer) -> bool:
+    return getattr(indexer, "use_fp4", False)
+
+
 def _step_applies(mla: MLA, md: DSAtrtllmAttentionMetadata, num_gen_tokens: int) -> bool:
     from tensorrt_llm._utils import get_sm_version
 
     mqa = mla.mqa
+    indexer = mqa.indexer
+    # Shared layers consume the selecting layer's global IDs without scanning the index.
+    pages = (32, 64, 128) if indexer is None or _uses_fp4(indexer) else (32, 64)
     heads = mla.num_heads_tp_cp
     return (
         not _is_mtp_draft_layer(mla)
@@ -212,12 +220,12 @@ def _step_applies(mla: MLA, md: DSAtrtllmAttentionMetadata, num_gen_tokens: int)
         and md.num_generations > 0
         and num_gen_tokens > 0
         and num_gen_tokens % md.num_generations == 0
-        and md.kv_cache_manager.tokens_per_block in (32, 64)
+        and md.kv_cache_manager.tokens_per_block in pages
     )
 
 
 def _indexer_applies(indexer: Indexer, md: DSAtrtllmAttentionMetadata, n: int) -> bool:
-    if indexer.use_fp4 or indexer.compress_ratio != 1 or indexer.head_dim != 128:
+    if indexer.compress_ratio != 1 or indexer.head_dim != 128:
         return False
     heads = indexer.n_heads
     if not 4 <= heads <= 128 or heads & (heads - 1) or indexer.top_k.needs_gvr_prior:
@@ -226,9 +234,9 @@ def _indexer_applies(indexer: Indexer, md: DSAtrtllmAttentionMetadata, n: int) -
 
     if not IS_CUTLASS_DSL_AVAILABLE:
         return False
-    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_fp8 import (
-        FloodgateScanRunner,
-    )
+    if _uses_fp4(indexer):
+        return heads in (32, 64) and n in (1, 4)
+    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import FloodgateScanRunner
 
     scan_rows = n if _wide_scan(md, n, heads) else 0
     stride, _ = _policy()
@@ -284,6 +292,10 @@ def applies(
         indexer_intermediates is not None
         and _step_applies(mla, md, num_gen_tokens)
         and _indexer_applies(indexer, md, num_gen_tokens // md.num_generations)
+        and (
+            not _uses_fp4(indexer)
+            or (len(indexer_intermediates) == 5 and indexer_intermediates[4] is not None)
+        )
         and _followers_apply(mla, md, num_gen_tokens)
     )
     if not ok and st is not None:
@@ -297,10 +309,16 @@ def _state_slot(index: int, count: int) -> int:
 
 
 def _scratch_ring(
-    mla: MLA, rows: int, device: torch.device, cap: int, *, inline_rescale: bool
+    mla: MLA,
+    rows: int,
+    device: torch.device,
+    cap: int,
+    *,
+    inline_rescale: bool,
+    use_fp4: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Return static list, active and retired state pointers for eager and graph execution."""
-    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_fp8 import STATE_WORDS
+    from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.runner import STATE_WORDS
 
     selector = getattr(mla, "_floodgate_selector", None)
     if selector is None:
@@ -310,7 +328,7 @@ def _scratch_ring(
     stack, index = selector
     count = stack.selectors
     assert 0 <= index < count
-    rotate = inline_rescale and count > 1
+    rotate = (inline_rescale or use_fp4) and count > 1
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         # A graph may replay after an interrupted eager step. Its initial state
         # must be cleared by a graph node, independent of Python ring rotation.
@@ -324,16 +342,21 @@ def _scratch_ring(
     if ring is None:
         lists = torch.empty((capacity, cap), dtype=torch.int32, device=device)
         states = lists.new_empty((3 if rotate else 1, capacity, STATE_WORDS))
-        if rotate:
-            states.zero_()
         ring = _ScratchRing(lists, states, rows)
         stack.buffers[key] = ring
     lists = ring.lists[:rows]
     if not rotate:
         return lists, ring.states[0, :rows], None
     if index != ring.next_index or rows != ring.rows:
-        # Recover after a partial forward or a change within the capacity bucket.
-        ring.states.zero_()
+        # Initialize all slots on first use, after a skipped selector or when rows change.
+        if use_fp4:
+            from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import (
+                FloodgateScanFP4Runner,
+            )
+
+            FloodgateScanFP4Runner.clear_states(ring.states)
+        else:
+            ring.states.zero_()
         ring.rows = rows
     ring.next_index = (index + 1) % count
     active = _state_slot(index, count)
@@ -379,9 +402,15 @@ def run_scan_only(
     inline_rescale: bool = False,
     clear_states: torch.Tensor | None = None,
     request_lens: torch.Tensor | None = None,
+    idx_q_scale: torch.Tensor | None = None,
 ) -> FloodgateSelection:
-    """Score keys, estimate the sampled threshold and emit global KV pool indices."""
-    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate.scan_fp8 import (
+    """Score keys, estimate the sampled threshold and emit global KV pool indices.
+
+    MXFP4 uses packed INT32 query scales [rows, index_heads, 1] in ``idx_q_scale``.
+    FP8 folds query scales into the weights and omits this argument.
+    """
+    from tensorrt_llm._torch.attention.kernels.blackwell.floodgate import (
+        FloodgateScanFP4Runner,
         FloodgateScanRunner,
     )
 
@@ -389,7 +418,13 @@ def run_scan_only(
         f"Floodgate decode: scan + varlen_sparse_mla (1/{stride}, z={z:g}), {rows} rows",
         key=f"floodgate_decode_{rows}_{scan_rows}_{pair_rows}",
     )
-    FloodgateScanRunner.run(
+    if idx_q_scale is not None:
+        run_scan = partial(FloodgateScanFP4Runner.run, idx_q_scale=idx_q_scale, sf_format="mxfp4")
+        states_cleared = clear_states is not None
+    else:
+        run_scan = partial(FloodgateScanRunner.run, inline_rescale=inline_rescale)
+        states_cleared = not inline_rescale or clear_states is not None
+    run_scan(
         q,
         pool,
         md._cached_block_table_gen,
@@ -409,8 +444,7 @@ def run_scan_only(
         mla_block_scale=block_scale,
         mla_block_offset=block_offset,
         rows_per_request=n,
-        states_cleared=not inline_rescale or clear_states is not None,
-        inline_rescale=inline_rescale,
+        states_cleared=states_cleared,
         clear_states=clear_states,
         request_lens=request_lens,
         pdl=_pdl(),
@@ -513,6 +547,7 @@ def _overlap_rescale(
     if (
         indexer is None
         or indexer_intermediates is None
+        or _uses_fp4(indexer)
         or rows != 4 * md.num_generations
         or not _prefer_external_q4(
             md,
@@ -606,18 +641,29 @@ def run(
     indexer = mqa.indexer
     stride, z = _policy()
     topk = indexer.index_topk
-    inline_mode = os.environ.get(INLINE_RESCALE_ENV, "auto")
-    prefer_ext = inline_mode == "auto" and _prefer_external_q4(md, rows, n, indexer.n_heads)
-    inline_rescale = prepared is None and inline_mode != "0" and not prefer_ext
+    use_fp4 = _uses_fp4(indexer)
+    idx_q_scale = None
+    inline_rescale = False
     if prepared is None:
         assert indexer_intermediates is not None
+        if not use_fp4:
+            inline_mode = os.environ.get(INLINE_RESCALE_ENV, "auto")
+            prefer_ext = inline_mode == "auto" and _prefer_external_q4(md, rows, n, indexer.n_heads)
+            inline_rescale = inline_mode != "0" and not prefer_ext
         lists, states, clear_states = _scratch_ring(
-            mla, rows, q.device, _list_cap(manager, topk), inline_rescale=inline_rescale
+            mla,
+            rows,
+            q.device,
+            _list_cap(manager, topk),
+            inline_rescale=inline_rescale,
+            use_fp4=use_fp4,
         )
-        if inline_rescale:
+        if use_fp4 or inline_rescale:
             start = md.num_ctx_tokens
-            q_fp8, _, _, weights, _ = indexer_intermediates
-            idx_q, idx_w = q_fp8[start : start + rows], weights[start : start + rows]
+            queries, _, _, weights, q_scale = indexer_intermediates
+            idx_q, idx_w = queries[start : start + rows], weights[start : start + rows]
+            if use_fp4:
+                idx_q_scale = q_scale[start : start + rows]
         else:
             idx_q, idx_w, _, _ = _rescale_indexer(
                 md,
@@ -628,6 +674,7 @@ def run(
                 overlap=False,
             )
     else:
+        assert not use_fp4
         idx_q, idx_w, lists, states = prepared
         clear_states = None
     idx_kv = manager.get_indexer_k_cache_buffers(indexer.layer_idx)
@@ -670,6 +717,7 @@ def run(
         inline_rescale=inline_rescale,
         clear_states=clear_states,
         request_lens=request_lens,
+        idx_q_scale=idx_q_scale,
     )
     st.row_lens = kv_lens
     st.selection = sel
