@@ -49,6 +49,9 @@ from .tma_scan_step import tma_scan_step
 
 __all__ = ["FloodgateScanFP4Runner"]
 
+# One high bit per E8M0 byte, expressed as a signed Int32.
+_SCALE_HIGH_BITS = 0x80808080 - (1 << 32)
+
 
 @dataclass(frozen=True)
 class _ScanFP4Config(fp8._ScanConfig):
@@ -66,6 +69,11 @@ def _round_pair(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Int32:
 @dsl_user_op
 def _pad_vector(addr: Int64, *, loc=None, ip=None) -> None:
     fp8._ptx("st.global.v4.b32 [$0], {-1,-1,-1,-1};", [addr], "l", loc, ip)
+
+
+@dsl_user_op
+def _mask_pair(a: Int32, b: Int32, *, loc=None, ip=None) -> Int32:
+    return fp8._i32("set.ge.u32.f16x2 $0, $1, $2;", [a, b], "r,r", loc, ip)
 
 
 class _V2ScanFP4(fp8._V2Scan):
@@ -91,8 +99,10 @@ class _V2ScanFP4(fp8._V2Scan):
         # slice. Building the plan or converting weights needs extra registers.
         self.split_local = (
             config.batch_q4
-            and self.parts == 2
-            and not config.pair_rows
+            and (
+                (self.parts == 2 and not config.pair_rows)
+                or (self.parts == 1 and config.pair_rows and config.scan_groups == 3)
+            )
             and config.scan_plan_given
             and config.weight_dtype == torch.float32
         )
@@ -100,6 +110,13 @@ class _V2ScanFP4(fp8._V2Scan):
         self.mma_shape = (2 * self.scan_tile, self.mma_cols, self.index_dim)
         self.padded_n = (self.scan_n + 127) // 128 * 128
         self._setup_list_storage()
+        # The packed-add path doubles positive dots on a subset of heads.
+        # The weight loader and both score paths must select the same heads.
+        self.scale_weights = self.split_local and self.parts == 2
+        self.scaled_heads_per_eight = 6
+        self.guard_keys = self.scale_weights and config.sf_format == "mxfp4"
+        if self.scale_weights:
+            self.item_words = 6
         self.parallel_gates = config.parallel_gates and config.warp_gate
         self.four_gates = self.split_local and self.parallel_gates and config.four_gates
         self.sparse_local = (
@@ -124,6 +141,7 @@ class _V2ScanFP4(fp8._V2Scan):
             and not self.parallel_gates
         )
         self.single_query = config.single_scan and config.scan_qn == 1
+        self.short_stream = self.early_short_fence and self.streaming_q1 and not config.list_window
         if self.single_query:
             self.scan_item_slots = 1
 
@@ -206,6 +224,9 @@ class _V2ScanFP4(fp8._V2Scan):
         )
 
         pad_slots = slots if self.loader_pad else 0
+        scale_slots = slots if self.scale_weights else 0
+        # One flag per local step. Each step stores four FP16 rows in shared memory.
+        flag_count = fp8.MAX_SMEM_BYTES // (8 * self.scan_tile) if self.guard_keys else 0
 
         @cute.struct
         class ScanScratch:
@@ -226,6 +247,7 @@ class _V2ScanFP4(fp8._V2Scan):
             q_full: cute.struct.MemRange[Int64, slots]
             padded: cute.struct.MemRange[Int64, pad_slots]
             q_empty: cute.struct.MemRange[Int64, slots]
+            scaled: cute.struct.MemRange[Int64, scale_slots]
             w_full: cute.struct.MemRange[Int64, slots]
             w_empty: cute.struct.MemRange[Int64, slots]
             acc_full: cute.struct.MemRange[Int64, self.scan_ready_stages]
@@ -234,6 +256,7 @@ class _V2ScanFP4(fp8._V2Scan):
             hist: cute.struct.Align[cute.struct.MemRange[Int32, self.hist_words], 16]
             tmem_dealloc_mbar_ptr: Int64
             tmem_holding_buf: Int32
+            key_flags: cute.struct.MemRange[Int32, flag_count]
 
         available = fp8.MAX_SMEM_BYTES - fp8.STATIC_SMEM_BYTES - ScanScratch.size_in_bytes()
         if cutlass.const_expr(available < 0):
@@ -330,6 +353,15 @@ class _V2ScanFP4(fp8._V2Scan):
         smem = utils.SmemAllocator()
         shared = smem.allocate(SharedStorage)
         storage = shared.scratch
+        # A single scan row starts at step zero. Its length and slice boundaries
+        # suffice to recover the offset and the all-direct row sentinel.
+        if cutlass.const_expr(self.single_query and self.cfg.scan_plan_given):
+            blk_reg, blk_reg2, live_keys = self._plan_blocks(mScanPlan, cluster, cta, warp_idx)
+            p0 = mScanPlan[cluster, 2]
+            p1 = mScanPlan[cluster, 3]
+            off0 = p0
+            lens0 = mScanPlan[cluster, 4]
+            row0 = Int32(lens0 <= self.cfg.direct_limit)
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf,
             barrier_for_retrieve=self.tmem_ptr_sync_bar,
@@ -355,6 +387,8 @@ class _V2ScanFP4(fp8._V2Scan):
                     if cutlass.const_expr(self.loader_pad):
                         cute.arch.mbarrier_init(storage.padded.data_ptr() + i, 1)
                     cute.arch.mbarrier_init(storage.q_empty.data_ptr() + i, 1)
+                    if cutlass.const_expr(self.scale_weights):
+                        cute.arch.mbarrier_init(storage.scaled.data_ptr() + i, 1)
                     cute.arch.mbarrier_init(storage.w_full.data_ptr() + i, 1)
                     cute.arch.mbarrier_init(
                         storage.w_empty.data_ptr() + i, 4 * self.cfg.scan_groups
@@ -364,25 +398,12 @@ class _V2ScanFP4(fp8._V2Scan):
                 for i in cutlass.range_constexpr(self.cfg.scan_acc_stages):
                     cute.arch.mbarrier_init(storage.acc_empty.data_ptr() + i, 8)
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mnk, is_relaxed=True)
-        # Overlap plan and first-page reads with cluster barrier initialization.
-        blk_reg, blk_reg2 = Int32(0), Int32(0)
-        live_keys = Int32(0)
         if cutlass.const_expr(self.cfg.scan_plan_given):
+            if cutlass.const_expr(not self.single_query):
+                blk_reg, blk_reg2, live_keys = self._plan_blocks(mScanPlan, cluster, cta, warp_idx)
+                row0, off0, p0, p1 = [mScanPlan[cluster, i] for i in range(4)]
+                lens0 = mScanPlan[cluster, 4 + cute.arch.lane_idx()]
             lane = cute.arch.lane_idx()
-            # Issue the loader's independent reads before any lane consumes the header.
-            loader = Int32(warp_idx == self.scan_load_warp_id)
-            plan = mScanPlan.iterator + cluster * mScanPlan.layout.stride[0]
-            ids = plan + PLAN_BLOCK_IDS + cta * PLAN_BLOCKS + lane
-            blk_reg = fp8.ld_s32_if(ids.toint(), loader)
-            blk_reg2 = blk_reg
-            if cutlass.const_expr(self.item_blk_regs > 1):
-                blk_reg2 = fp8.ld_s32_if((ids + 32).toint(), loader)
-            if cutlass.const_expr(
-                self.cfg.scan_evict_min_keys > 0 and self.cfg.scan_qn == self.cfg.rows_per_request
-            ):
-                live_keys = fp8.ld_s32_if((plan + PLAN_LIVE_KEYS).toint(), loader)
-            row0, off0, p0, p1 = [mScanPlan[cluster, i] for i in range(4)]
-            lens0 = mScanPlan[cluster, 4 + lane]
             if warp_idx == self.scan_load_warp_id:
                 length = cute.arch.shuffle_sync(lens0, 0)
                 steps = cutlass.min(
@@ -401,6 +422,7 @@ class _V2ScanFP4(fp8._V2Scan):
                         self.cfg.page_size * (self.index_dim // 2 + self.sf_bytes),
                     )
         else:
+            blk_reg, blk_reg2, live_keys = Int32(0), Int32(0), Int32(0)
             row0, off0, p0, p1, lens0 = self._scan_range(mCtxLens, cluster, clusters)
         hist_base = Int32(storage.hist.data_ptr().toint())
         scan = SimpleNamespace(
@@ -437,6 +459,8 @@ class _V2ScanFP4(fp8._V2Scan):
             q_full=storage.q_full.data_ptr(),
             padded=storage.padded.data_ptr(),
             q_empty=storage.q_empty.data_ptr(),
+            scaled=storage.scaled.data_ptr(),
+            key_flags=Int32(storage.key_flags.data_ptr().toint()),
             w_full=storage.w_full.data_ptr(),
             w_empty=storage.w_empty.data_ptr(),
             acc_full=storage.acc_full.data_ptr(),
@@ -518,10 +542,15 @@ class _V2ScanFP4(fp8._V2Scan):
                     cute.arch.griddepcontrol_launch_dependents()
             self._emit_direct_rows(scan, bidx, tidx, self.threads_per_cta)
         else:
-            if warp_idx == self.descriptor_warp_id:
-                self._stage_k_scales(scan)
-            if warp_idx == self.tmem_warp_id:
-                self._stage_q_scales(scan)
+            if cutlass.const_expr(self.single_query):
+                if warp_idx == self.descriptor_warp_id:
+                    self._stage_q_scales(scan)
+                    self._stage_k_scales(scan)
+            else:
+                if warp_idx == self.descriptor_warp_id:
+                    self._stage_k_scales(scan)
+                if warp_idx == self.tmem_warp_id:
+                    self._stage_q_scales(scan)
             if cutlass.const_expr(not self.cfg.single_scan):
                 if warp_idx == self.descriptor_warp_id or warp_idx == self.tmem_warp_id:
                     self._emit_direct_rows(scan, bidx, tidx % 64, 64)
@@ -537,7 +566,8 @@ class _V2ScanFP4(fp8._V2Scan):
                     **vars(scan), tmem32=tmem.retrieve_ptr(Float32), local_tidx=tidx % 128
                 )
                 self.scan_score(view, group)
-                cute.arch.cluster_arrive_relaxed()
+                if cutlass.const_expr(not self.single_query):
+                    cute.arch.cluster_arrive_relaxed()
             else:
                 cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
@@ -545,6 +575,26 @@ class _V2ScanFP4(fp8._V2Scan):
                 ptr = tmem.retrieve_ptr(Float32)
                 tmem.relinquish_alloc_permit()
                 tmem.free(ptr)
+
+    @cute.jit
+    def _plan_blocks(
+        self, table: cute.Tensor, cluster: Int32, cta: Int32, warp_idx: Int32
+    ) -> tuple[Int32, Int32, Int32]:
+        """Issue the loader's page-ID reads before consuming the plan header."""
+        lane = cute.arch.lane_idx()
+        live_keys = Int32(0)
+        loader = Int32(warp_idx == self.scan_load_warp_id)
+        plan = table.iterator + cluster * table.layout.stride[0]
+        ids = plan + PLAN_BLOCK_IDS + cta * PLAN_BLOCKS + lane
+        blk_reg = fp8.ld_s32_if(ids.toint(), loader)
+        blk_reg2 = blk_reg
+        if cutlass.const_expr(self.item_blk_regs > 1):
+            blk_reg2 = fp8.ld_s32_if((ids + 32).toint(), loader)
+        if cutlass.const_expr(
+            self.cfg.scan_evict_min_keys > 0 and self.cfg.scan_qn == self.cfg.rows_per_request
+        ):
+            live_keys = fp8.ld_s32_if((plan + PLAN_LIVE_KEYS).toint(), loader)
+        return blk_reg, blk_reg2, live_keys
 
     @cute.jit
     def _load_single(self, scan: SimpleNamespace) -> None:
@@ -646,33 +696,49 @@ class _V2ScanFP4(fp8._V2Scan):
             stage = s % stages
             cute.arch.mbarrier_wait(scan.sc_full + stage, s // stages % 2)
             ptr = words.iterator + stage * (self.scan_tile * self.sf_words)
-            if cutlass.const_expr(self.sf_words == 1):
+            if cutlass.const_expr(self.sf_words == 1 and not self.guard_keys):
                 utccp_required_smem_warp_transpose(ptr)
             else:
-                # Deinterleave NVFP4 into the two K=64 chunks before UTCCP.
-                values = cute.make_rmem_tensor(8, Int32)
+                # Transpose each 128-row group of scales and deinterleave the NVFP4 chunks.
+                k_high = Int32(0)
+                values = cute.make_rmem_tensor(4 * self.sf_words, Int32)
                 for i in cutlass.range_constexpr(4):
-                    src = 2 * ((i ^ (lane >> 3)) * 32 + lane)
-                    for k in cutlass.range_constexpr(2):
-                        values[2 * i + k] = fp8.ld_shared_i32(Int32((ptr + src + k).toint()))
+                    src = self.sf_words * ((i ^ (lane >> 3)) * 32 + lane)
+                    for k in cutlass.range_constexpr(self.sf_words):
+                        scale = fp8.ld_shared_i32(Int32((ptr + src + k).toint()))
+                        values[self.sf_words * i + k] = scale
+                        if cutlass.const_expr(self.guard_keys):
+                            # K scale bytes with both high bits set have exponent > 64 or are NaNs.
+                            k_high = k_high | (scale & (scale << 1))
                 cute.arch.sync_warp()
                 for i in cutlass.range_constexpr(4):
                     dst = lane * 4 + (i ^ (lane >> 3))
-                    for k in cutlass.range_constexpr(2):
-                        fp8.st_shared_i32(Int32((ptr + dst + k * 128).toint()), values[2 * i + k])
+                    for k in cutlass.range_constexpr(self.sf_words):
+                        fp8.st_shared_i32(
+                            Int32((ptr + dst + k * 128).toint()), values[self.sf_words * i + k]
+                        )
+                if cutlass.const_expr(self.guard_keys):
+                    if scan.use_local:
+                        risky = cute.arch.vote_any_sync((k_high & Int32(_SCALE_HIGH_BITS)) != 0)
+                        with cute.arch.elect_one():
+                            fp8.st_shared_i32(scan.key_flags + s * 4, Int32(risky))
             cute.arch.fence_view_async_shared()
             cute.arch.sync_warp()
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(scan.ring_full + stage, scan.leader)
 
     @cute.jit
-    def _write_q_scales(self, scan: SimpleNamespace, row: Int32, slot: Int32) -> None:
+    def _write_q_scales(self, scan: SimpleNamespace, row: Int32, slot: Int32) -> Int32:
         """Scatter groups of 32 heads directly into the SFB chunk layout."""
         lane = cute.arch.lane_idx()
+        q_high = Int32(0)
         dst = scan.sIQScale + slot * (self.sf_words * self.padded_n)
         for i in cutlass.range_constexpr(self.scan_n // 32):
             for k in cutlass.range_constexpr(self.sf_words):
                 w = scan.mIdxQScale[(32 * i + lane) * self.sf_words + k, row]
+                if cutlass.const_expr(self.guard_keys):
+                    # Test each E8M0 byte for codes >= 160 (11xxxxxx or 101xxxxx).
+                    q_high = q_high | (w & ((w << 1) | (w << 2)))
                 # Each CTA holds two consecutive queries at N=256.
                 # The two MMA tiles therefore consume (Q0,Q2) and (Q1,Q3).
                 j = i
@@ -683,6 +749,37 @@ class _V2ScanFP4(fp8._V2Scan):
                 fp8.st_shared_i32(Int32((dst + off).toint()), w)
         cute.arch.fence_view_async_shared()
         cute.arch.sync_warp()
+        return q_high
+
+    @cute.jit
+    def _halve_weights(self, scan: SimpleNamespace, slot: Int32, q_high: Int32) -> None:
+        """Keep nonzero halved weights normal and use scalar ReLU for unsafe rows.
+
+        With MXFP4 scales bounded by 2**32 for Q and 2**64 for K, a doubled
+        dot is at most 2 * 128 * 6**2 * 2**96. NVFP4 scales are at most 448.
+        Thus x + abs(x) cannot overflow on the packed path. Scaling the weight
+        by 1/2 exactly cancels the factor of two within each original FMA.
+        """
+        if scan.use_local:
+            lane = cute.arch.lane_idx()
+            sIW = scan.sIW
+            sItem = scan.sItem
+            unsafe = cutlass.Boolean(False)
+            values = []
+            for i in cutlass.range_constexpr(self.scaled_heads_per_eight):
+                val = Float32(sIW[lane * 8 + i, slot])
+                values.append(val)
+                unsafe = unsafe | ((abs(val) < Float32(2.0**-125)) & (val != Float32(0.0)))
+            if cutlass.const_expr(self.guard_keys):
+                unsafe = unsafe | ((q_high & Int32(_SCALE_HIGH_BITS)) != 0)
+            safe = not cute.arch.vote_any_sync(unsafe)
+            if safe:
+                for i in cutlass.range_constexpr(self.scaled_heads_per_eight):
+                    sIW[lane * 8 + i, slot] = values[i] * Float32(0.5)
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
+                sItem[5, slot] = Int32(safe)
+                cute.arch.mbarrier_arrive(scan.scaled + slot)
 
     @cute.jit
     def _stage_q_scales(self, scan: SimpleNamespace) -> None:
@@ -698,10 +795,12 @@ class _V2ScanFP4(fp8._V2Scan):
             pipeline.PipelineUserType.Consumer, self.scan_item_slots
         )
         if scan.p0 < scan.p1:
-            self._write_q_scales(scan, scan.row0, slot.index)
+            q_high = self._write_q_scales(scan, scan.row0, slot.index)
             # Wait for the first weight transfer before allowing slot zero to recycle.
             # A later item may reach the next phase while this transfer is still pending.
             cute.arch.mbarrier_wait(scan.w_full + slot.index, slot.phase)
+            if cutlass.const_expr(self.scale_weights):
+                self._halve_weights(scan, slot.index, q_high)
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(scan.q_full + slot.index, scan.leader)
             if cutlass.const_expr(self.loader_pad):
@@ -719,7 +818,9 @@ class _V2ScanFP4(fp8._V2Scan):
                 if cutlass.const_expr(self.loader_pad):
                     row, begin, count, length = [scan.sItem[i, slot.index] for i in range(4)]
                 if kind == self.ITEM_MAIN:
-                    self._write_q_scales(scan, scan.sItem[0, slot.index], slot.index)
+                    q_high = self._write_q_scales(scan, scan.sItem[0, slot.index], slot.index)
+                    if cutlass.const_expr(self.scale_weights):
+                        self._halve_weights(scan, slot.index, q_high)
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(scan.q_full + slot.index, scan.leader)
                 if cutlass.const_expr(self.loader_pad):
@@ -876,6 +977,18 @@ class _V2ScanFP4(fp8._V2Scan):
         if cutlass.const_expr(parts == 2):
             first = bidx * parts + t // workers
             t = t % workers
+        # When the entire grid is direct, no list can extend beyond the direct limit.
+        # Fill its fixed tail while the row length and first page arrive.
+        fixed_tail = (
+            parts == 2
+            and self.split_local
+            and not self.cfg.pair_rows
+            and self.parallel_gates
+            and self.list_cap <= 8 * 4 * workers
+            and self.list_cap % (4 * workers) == 0
+        )
+        vectors = self.list_cap // (4 * workers)
+        prefix = min(vectors, (self.cfg.direct_limit + 4 * workers - 1) // (4 * workers))
         for row in cutlass.range(
             first * stride, scan.batch, 2 * scan.clusters * parts * stride, unroll=1
         ):
@@ -885,12 +998,33 @@ class _V2ScanFP4(fp8._V2Scan):
                 extent = self._scan_len(scan.mCtxLens, row // self.cfg.scan_qn)
                 direct = extent <= self.cfg.direct_limit
             if direct:
+                if cutlass.const_expr(fixed_tail):
+                    # Load the first page independently of the length, including for empty rows.
+                    first_page = fp8.ld_s32_if(
+                        scan.mla_bt_base + Int64(self._request(row)) * scan.mla_bt_stride * 4,
+                        Int32((t < page) and (scan.mMlaBT.shape[1] > 0)),
+                    )
                 length = cutlass.max(self._row_len(scan.mCtxLens, row + stride - 1), 0)
+                dst = self._list_addr(scan.lists_base, row)
+                if cutlass.const_expr(fixed_tail):
+                    for i in cutlass.range_constexpr(prefix, vectors):
+                        _pad_vector(dst + Int64(t + i * workers) * 16)
                 if t == 0:
                     fp8.st_global_i32(self._state_addr(scan.states_base, row), length)
-                dst = self._list_addr(scan.lists_base, row)
                 written = cutlass.min(length, self.list_cap)
-                for slot in cutlass.range(t, written, workers, unroll=1):
+                if cutlass.const_expr(fixed_tail):
+                    for i in cutlass.range_constexpr(prefix):
+                        vec = i * workers + t
+                        if vec * 4 >= written:
+                            _pad_vector(dst + Int64(vec) * 16)
+                first_slot = t
+                if cutlass.const_expr(fixed_tail):
+                    if t < page and t < written:
+                        key = cutlass.min(t | 7, length - 1) - (t & 7)
+                        block = first_page * scan.mla_block_scale + scan.mla_block_offset
+                        fp8.st_global_i32(dst + Int64(t) * 4, block * page + key)
+                    first_slot = first_slot + page
+                for slot in cutlass.range(first_slot, written, workers, unroll=1):
                     key = cutlass.min(slot | 7, length - 1) - (slot & 7)
                     block = scan.mMlaBT[self._request(row), key // page]
                     block = block * scan.mla_block_scale + scan.mla_block_offset
@@ -901,10 +1035,11 @@ class _V2ScanFP4(fp8._V2Scan):
                     fp8.st_global_i32(dst + Int64(slot) * 4, entry)
                 if t < ((-written) & 3):
                     fp8.st_global_i32(dst + Int64(written + t) * 4, Int32(-1))
-                for v in cutlass.range(
-                    (written + 3) // 4 + t, self.list_cap // 4, workers, unroll=1
-                ):
-                    _pad_vector(dst + Int64(v) * 16)
+                if cutlass.const_expr(not fixed_tail):
+                    for v in cutlass.range(
+                        (written + 3) // 4 + t, self.list_cap // 4, workers, unroll=1
+                    ):
+                        _pad_vector(dst + Int64(v) * 16)
 
     @cute.jit
     def _pad_from_loader(
@@ -1113,6 +1248,9 @@ class _V2ScanFP4(fp8._V2Scan):
                     fp8.red_add_global(
                         self._state_addr(scan.states_base, Int32(0)) + 8, 4 * single_count
                     )
+            # The remaining gate and list passes only access CTA-local and
+            # global data. Let the allocator retire TMEM concurrently.
+            cute.arch.cluster_arrive_relaxed()
             single_length = cute.arch.shuffle_sync(scan.lens0, 0)
             if scan.cluster == 0 and scan.cta == 0:
                 single_rank = self._gate_rank(single_length)
@@ -1153,7 +1291,12 @@ class _V2ScanFP4(fp8._V2Scan):
                         j0 = (
                             group - steps % self.cfg.scan_groups + self.cfg.scan_groups
                         ) % self.cfg.scan_groups
-                    if cutlass.const_expr(self.split_local) and scan.use_local:
+                    local_loop = scan.use_local
+                    if cutlass.const_expr(self.scale_weights):
+                        if scan.use_local:
+                            cute.arch.mbarrier_wait(scan.scaled + slot.index, slot.phase)
+                            local_loop = item[5, slot.index] != 0
+                    if cutlass.const_expr(self.split_local) and local_loop:
                         # Bound the sample backlog before gate selection begins.
                         for lo in cutlass.range(0, count, self.sample_chunk_steps, unroll=1):
                             hi = cutlass.min(lo + self.sample_chunk_steps, count)
@@ -1194,7 +1337,11 @@ class _V2ScanFP4(fp8._V2Scan):
                             )
                             if cutlass.const_expr(self.cfg.pipeline_q4):
                                 phase ^= 1
-                        if cutlass.const_expr(self.cfg.batch_q4 and not self.split_local):
+                        # Local rows that failed the weight guard use the same
+                        # publication pass as the other unsplit schedules.
+                        if cutlass.const_expr(
+                            self.cfg.batch_q4 and (not self.split_local or self.scale_weights)
+                        ):
                             if scan.use_local:
                                 self._publish_local_samples(
                                     scan, group, row, length, begin, steps, count
@@ -1263,6 +1410,16 @@ class _V2ScanFP4(fp8._V2Scan):
     def _list_bits(self, words: list[Int32], gate: Int32) -> Int32:
         """Pack four pairs of FP16 comparison results into one byte."""
         if cutlass.const_expr(self.split_local and self.cfg.wide_list):
+            # Multiplication by -65537 turns each true half (0xffff) into
+            # one without carries across halves, modulo 2**32. The factors of
+            # four leave even positions for the low keys and odd for the high.
+            packed = Int32(0)
+            for i in cutlass.range_constexpr(4):
+                packed += _mask_pair(words[i], gate) * (-65537 << (2 * i))
+            return (packed | packed >> 15) & Int32(255)
+        if cutlass.const_expr(
+            (self.split_local and self.cfg.pair_rows) or self.short_stream or self.single_query
+        ):
             # True is 0x3c00 in each half. Take distinct bits for neighboring
             # keys, align the two nibbles, then fold the upper half onto the lower.
             x = [fp8.hset2_ge(words[j], gate) for j in range(4)]
@@ -1277,7 +1434,7 @@ class _V2ScanFP4(fp8._V2Scan):
         self, list_addr: Int64, slot: Int32, first_id: Int32, bits: Int32, ab: Int32
     ) -> None:
         """Emit the first two hits without a loop when few keys meet the gate."""
-        if cutlass.const_expr(self.sparse_local):
+        if cutlass.const_expr(self.sparse_local or self.single_query):
             for i in cutlass.range_constexpr(2):
                 e = fp8.bfind_u32(bits)
                 if bits != 0 and slot + i < self.list_cap:
@@ -1390,8 +1547,48 @@ class _V2ScanFP4(fp8._V2Scan):
         policy = fp8.l2_evict_last_policy()
         addr = scan.scores_base + (Int64(first) * scan.scores_stride + pos) * 2
         regs = [cute.make_fragment_like(coords, Float32) for _ in range(self.mma_cols // width)]
-        if cutlass.const_expr(self.cfg.pipeline_q4):
+        if cutlass.const_expr(self.cfg.pipeline_q4 or self.short_stream):
             cute.copy(tc, src[None, None, None, 0, 0], regs[0])
+        tile_data = SimpleNamespace(
+            step=s,
+            slot=slot,
+            part=part,
+            wslot=wslot,
+            tc=tc,
+            src=src,
+            regs=regs,
+            row=row,
+            length=length,
+            addr=addr,
+            key=key,
+            pos=pos,
+            policy=policy,
+        )
+        if cutlass.const_expr(local_only and self.guard_keys):
+            # The MMA completion also orders the K flag. Overlap its shared
+            # load with the first TMEM load before choosing the reduction.
+            risky = fp8.ld_shared_i32(scan.key_flags + (s >> 1) * 4)
+            if risky == 0:
+                self._reduce_tile(scan, tile_data, local_only)
+            else:
+                self._reduce_tile(scan, tile_data, local_only, restore=True)
+        else:
+            self._reduce_tile(scan, tile_data, local_only)
+
+    @cute.jit
+    def _reduce_tile(
+        self,
+        scan: SimpleNamespace,
+        tile: SimpleNamespace,
+        local_only: cutlass.Constexpr,
+        restore: cutlass.Constexpr = False,
+    ) -> None:
+        """Reduce the original dot products in order, restoring weights on high-exponent K tiles."""
+        s, slot, part, wslot = tile.step, tile.slot, tile.part, tile.wslot
+        tc, src, regs = tile.tc, tile.src, tile.regs
+        row, length, addr = tile.row, tile.length, tile.addr
+        key, pos, policy = tile.key, tile.pos, tile.policy
+        width = 32
         packed = []
         for qi in cutlass.range_constexpr(self.cfg.scan_qn // self.parts):
             q = qi * self.parts + part
@@ -1400,32 +1597,47 @@ class _V2ScanFP4(fp8._V2Scan):
                 base = qi * self.cfg.index_heads + h0
                 w = q * self.cfg.index_heads + h0
                 chunk = base // width
-                if cutlass.const_expr(not self.cfg.pipeline_q4):
+                if cutlass.const_expr(not self.cfg.pipeline_q4 and not self.short_stream):
                     cute.copy(tc, src[None, None, None, 0, chunk], regs[chunk])
                 cute.arch.fence_view_async_tmem_load()
                 if cutlass.const_expr(base + width == self.mma_cols):
                     self._release_acc(scan, slot)
-                elif cutlass.const_expr(self.cfg.pipeline_q4):
+                elif cutlass.const_expr(self.cfg.pipeline_q4 or self.short_stream):
                     cute.copy(tc, src[None, None, None, 0, chunk + 1], regs[chunk + 1])
                 vec = regs[chunk].load()
                 for h in cutlass.range_constexpr(0, width, 2):
-                    x = cutlass.max(vec[h], Float32(0.0))
-                    y = cutlass.max(vec[h + 1], Float32(0.0))
                     weights = Float32(scan.sIW[w + h, wslot]), Float32(scan.sIW[w + h + 1, wslot])
+                    scaled = (
+                        local_only and self.scale_weights and h % 8 < self.scaled_heads_per_eight
+                    )
+                    if cutlass.const_expr(scaled and not restore):
+                        x, y = cute.arch.add_packed_f32x2(
+                            (vec[h], vec[h + 1]), (abs(vec[h]), abs(vec[h + 1])), rnd="rn"
+                        )
+                    else:
+                        x = cutlass.max(vec[h], Float32(0.0))
+                        y = cutlass.max(vec[h + 1], Float32(0.0))
+                    if cutlass.const_expr(scaled and restore):
+                        weights = cute.arch.mul_packed_f32x2(
+                            weights, (Float32(2.0), Float32(2.0)), rnd="rn"
+                        )
                     j = h % 4
                     ps[j], ps[j + 1] = cute.arch.fma_packed_f32x2(
                         (x, y), weights, (ps[j], ps[j + 1]), rnd="rn"
                     )
             score = (ps[0] + ps[1]) + (ps[2] + ps[3])
             if cutlass.const_expr(self.split_local):
-                if cutlass.const_expr(qi == 0):
+                if cutlass.const_expr(qi % 2 == 0):
                     first_score = score
                 else:
                     pair = _round_pair(first_score, score)
                     packed.extend([pair, pair >> 16])
             else:
-                score = cutlass.max(cutlass.min(score, Float32(65504.0)), Float32(-65504.0))
-                bits = pack_f16x2(Float16(score), Float16(0.0))
+                if cutlass.const_expr(self.short_stream):
+                    bits = _round_pair(score, Float32(0.0))
+                else:
+                    score = cutlass.max(cutlass.min(score, Float32(65504.0)), Float32(-65504.0))
+                    bits = pack_f16x2(Float16(score), Float16(0.0))
                 if cutlass.const_expr(self.cfg.batch_q4):
                     packed.append(bits)
                 else:
@@ -1435,10 +1647,14 @@ class _V2ScanFP4(fp8._V2Scan):
         if cutlass.const_expr(self.cfg.batch_q4):
             local_step = s >> 1 if self.parts == 2 else s
             if cutlass.const_expr(local_only):
-                # The two MMA slices own (Q0, Q2) and (Q1, Q3), respectively.
+                # The two-slice layout interleaves (Q0, Q2) with (Q1, Q3).
+                # A single slice holds all four queries in row order.
                 offset = (local_step * 4 + part) * self.scan_tile + key
-                fp8.st_shared_u16(scan.local_base + offset * 2, packed[0])
-                fp8.st_shared_u16(scan.local_base + offset * 2 + 4 * self.scan_tile, packed[1])
+                for i in cutlass.range_constexpr(4 // self.parts):
+                    fp8.st_shared_u16(
+                        scan.local_base + offset * 2 + i * self.parts * 2 * self.scan_tile,
+                        packed[i],
+                    )
             else:
                 self._store_part(
                     scan, row, part, local_step, addr, key, pos, length, packed, policy
@@ -1732,6 +1948,8 @@ class FloodgateScanFP4Runner(fp8.FloodgateScanRunner):
             short_steps = (
                 _V2ScanFP4.SHORT_LIST_MAX_STEPS if t == 1 else _V2ScanFP4.SHORT_LIST_CAPACITY
             )
+        if short_steps and streaming and not list_window and plan_given:
+            wide_list = True
         # Computing the plan in the kernel leaves too few registers for
         # parallel gates with 32 index heads or paired lists. Short lists use
         # the same shared memory as the additional gate histograms.
