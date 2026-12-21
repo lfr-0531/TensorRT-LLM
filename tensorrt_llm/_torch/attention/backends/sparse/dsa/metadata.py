@@ -303,6 +303,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._cached_block_table_gen = None
         self._cached_req_idx_ctx = None
         self._cached_req_idx_gen = None
+        self._floodgate_step = None
         # Cross-layer fan-out of the DSA index remap (TRTLLM_DISABLE_DSA_GROUP_REMAP).
         # `_group_remap_struct` is the (static) full+shared indexer
         # group layout; `_group_remap_batched` holds the current forward's
@@ -1656,6 +1657,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # (replay does not re-run this).
         self._group_remap_batched.clear()
         self.nvfp4_mla_context_fp8_scratch = None
+        self._floodgate_step = None
 
     def _ensure_pool_view_cached(self):
         """Compute and cache values used by
