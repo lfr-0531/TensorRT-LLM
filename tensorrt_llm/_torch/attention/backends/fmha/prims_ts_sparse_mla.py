@@ -136,6 +136,8 @@ class _SparsePlan:
 class PrimsTSSparseMlaFmha(Fmha):
     """DeepSeek-V4 generation-phase sparse MLA on the PrimTS Blackwell kernels."""
 
+    supports_sparse_attn_indices = True
+
     # The native kernel reads one KV head of 512 channels per selected token.
     MAX_HEADS = 128
     # Plans live in ``TrtllmAttentionMetadata.fmha_plan_caches`` under this key,
@@ -279,11 +281,29 @@ class PrimsTSSparseMlaFmha(Fmha):
         if q.shape[1] != heads * _LATENT_DIM:
             return f"query width must be {heads * _LATENT_DIM}, got {q.shape[1]}."
 
-        indices = fwd.sparse_runtime_params.sparse_attn_indices
+        sparse_runtime = fwd.sparse_runtime_params
+        if (
+            (
+                sparse_runtime.sparse_attn_offsets is not None
+                and sparse_runtime.sparse_attn_offsets.numel() > 0
+            )
+            or sparse_runtime.max_num_ctas_per_seq_kv is not None
+            or sparse_runtime.sparse_attn_indices_block_size not in (0, 1)
+        ):
+            return "secondary offsets, CTA overrides, and block_size > 1 are not supported."
+        indices = sparse_runtime.sparse_attn_indices
         if not isinstance(indices, torch.Tensor):
             return "dual-pool sparse indices are required."
-        if indices.ndim != 2 or indices.dtype != torch.int32 or indices.shape[0] != rows:
-            return "sparse indices must be int32 [rows, window + compressed]."
+        if (
+            indices.ndim != 2
+            or indices.dtype != torch.int32
+            or indices.device != q.device
+            or indices.is_neg()
+            or indices.shape[0] != rows
+        ):
+            return (
+                "sparse indices must be non-negated int32 [rows, window + compressed] on q.device."
+            )
         if indices.stride(-1) != 1:
             return "sparse index rows must be contiguous."
         window = int(attn.sparse_attention_config.window_size)

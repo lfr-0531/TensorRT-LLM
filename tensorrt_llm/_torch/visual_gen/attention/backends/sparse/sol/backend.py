@@ -32,9 +32,10 @@ serve one ``SolParams``:
 
 ``disabled_until_timestep`` is the dense-prefix control shared with skip
 softmax: the layer runs dense while the normalized timestep is at or above the
-cutoff and switches to SOL below it. The TRTLLM wrapper prepares that timestep
-as a host value before CUDA Graph capture; the CuTeDSL backend reads the phase
-the CUDA Graph runner resolved for the graph key.
+cutoff and switches to SOL below it. During CUDA Graph execution, the CUDA
+Graph runner resolves that dense-or-sparse phase once per call on the host and
+publishes it for both the TRTLLM wrapper and the CuTeDSL backend; eager calls
+outside the runner derive the phase from the timestep.
 """
 
 from __future__ import annotations

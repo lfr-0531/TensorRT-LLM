@@ -67,8 +67,8 @@ from .interface import (AttentionBackend, AttentionForwardArgs,
                         RopeParams, merge_attention_forward_args)
 from .mixed_precision_rows import store_mixed_precision_low_rows
 from .sparse.hooks import has_sparse_mla_hooks, prepare_sparse_runtime_params
-from .sparse.params import (SparseAttnPrediction, SparseKVPrediction,
-                            SparseParams)
+from .sparse.params import (EMPTY_SPARSE_RUNTIME_PARAMS, SparseAttnPrediction,
+                            SparseKVPrediction, SparseParams)
 from .sparse.skip_softmax import SkipSoftmaxParams
 from .utils import log_attention_failure_context
 
@@ -3356,6 +3356,12 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 and fwd.sage_attn_qk_dtype is None and not fwd.qk_fp8_per_tensor
                 and not fwd.v_fp8_per_tensor and fwd.kv_append is None
                 and fwd.sparse_backend_args is None
+                and self.sparse_params is None
+                and getattr(self.sparse_kv_predict, "__func__",
+                            None) is TrtllmAttention.sparse_kv_predict
+                and getattr(self.sparse_attn_predict, "__func__",
+                            None) is TrtllmAttention.sparse_attn_predict
+                and getattr(metadata, "num_sparse_topk", 0) == 0
                 and not fwd.skip_mla_rope_generation
                 and metadata.num_generations == 0 and metadata.num_contexts > 0
                 and not metadata.is_cross
@@ -3450,6 +3456,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         # layer index, window and KV scale defaults
         fwd.is_fused_qkv = True
         fwd.update_kv_cache = True
+        fwd.sparse_runtime_params = EMPTY_SPARSE_RUNTIME_PARAMS
         if fwd.cu_q_seqlens is None:
             fwd.cu_q_seqlens = metadata.cu_q_seqlens
         if fwd.cu_kv_seqlens is None:
@@ -3830,16 +3837,22 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         method and return ``None`` for dense calls.
         """
         backend_args = forward_args.sparse_backend_args
-        if backend_args is not None and (
-                backend_args.block_sparse_inputs is not None
-                or backend_args.topk_indices is not None):
+        has_precomputed = backend_args is not None and (
+            backend_args.block_sparse_inputs is not None
+            or backend_args.topk_indices is not None)
+        param_prediction = (self.sparse_params.predict_sparse_attn(
+            forward_args, metadata) if self.sparse_params is not None else None)
+        if has_precomputed:
+            if param_prediction is not None:
+                raise ValueError(
+                    "Cannot combine precomputed sparse_backend_args routes with "
+                    f"parameter-driven prediction from {type(self.sparse_params).__name__}"
+                )
             return SparseAttnPrediction(
                 indices=backend_args.topk_indices,
                 block_sparse_inputs=backend_args.block_sparse_inputs,
             )
-        if self.sparse_params is not None:
-            return self.sparse_params.predict_sparse_attn(forward_args)
-        return None
+        return param_prediction
 
     def mla_rope_generation(
         self,

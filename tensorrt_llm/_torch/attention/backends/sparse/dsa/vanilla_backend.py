@@ -34,7 +34,6 @@ Shapes and coordinates use this notation throughout:
 
 import math
 import os
-from dataclasses import replace
 from typing import Optional
 
 import torch
@@ -51,6 +50,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.attention.backends.sparse.params import (
     SparseAttnPrediction,
     SparseKVPrediction,
+    SparseRuntimeParams,
 )
 from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
 from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
@@ -2219,8 +2219,7 @@ class DSAVanillaAttention(VanillaAttention):
         )
 
         local_topk, sparse_attn_indices = self._predict_topk(q, k, metadata, forward_args)
-        forward_args.sparse_runtime_params = replace(
-            forward_args.sparse_runtime_params,
+        forward_args.sparse_runtime_params = SparseRuntimeParams(
             sparse_attn_indices=sparse_attn_indices,
             sparse_attn_offsets=None,
         )

@@ -31,8 +31,13 @@ class H3VSAMetadata:
     valid_bits: torch.Tensor
     prefix_tiles: int
     sparsity: float
+    topk: int
+    prefix_range: torch.Tensor
+    all_tiles_range: torch.Tensor
+    bsr_row_starts: torch.Tensor
     even_pair_query_tiles: torch.Tensor
     even_pair_restore: torch.Tensor
+    even_pair_counts: torch.Tensor
 
 
 _context = ContextVar("h3_vsa", default=None)
@@ -84,25 +89,41 @@ def build_h3_vsa_metadata(segments, sparsity, device):
     inverse[source[valid]] = torch.arange(source.numel())[valid]
     words = (valid.reshape(-1, 32).long() * (1 << torch.arange(32))).sum(-1)
     ntiles = len(tiles)
+    body_tiles = ntiles - prefix_tiles
+    topk = max(1, math.ceil((1 - sparsity) * body_tiles)) if body_tiles > 0 else 0
+    prefix_paired = prefix_tiles + (prefix_tiles % 2)
+    body_paired = body_tiles + (body_tiles % 2)
     query_tiles = list(range(prefix_tiles))
     if prefix_tiles % 2:
         query_tiles.append(prefix_tiles - 1)
     query_tiles.extend(range(prefix_tiles, ntiles))
-    if (ntiles - prefix_tiles) % 2:
+    if body_tiles % 2:
         query_tiles.append(ntiles - 1)
     restore = torch.arange(ntiles, dtype=torch.long)
     restore[prefix_tiles:] += prefix_tiles % 2
+    row_counts = [ntiles] * prefix_paired + [prefix_tiles + topk] * body_paired
+    body_row_len = prefix_tiles + topk
+    prefix_starts = torch.arange(prefix_tiles, dtype=torch.int32) * ntiles
+    body_starts = (
+        prefix_tiles * ntiles + torch.arange(body_tiles + 1, dtype=torch.int32) * body_row_len
+    )
+    bsr_row_starts = torch.cat((prefix_starts, body_starts), dim=0)
     sizes_dev = sizes.to(device)
     return H3VSAMetadata(
-        source.to(device),
-        inverse.to(device),
-        sizes_dev,
-        sizes_dev.to(torch.int32),
-        words.to(device=device, dtype=torch.uint32),
-        prefix_tiles,
-        sparsity,
-        torch.tensor(query_tiles, dtype=torch.long, device=device),
-        restore.to(device),
+        source=source.to(device),
+        inverse=inverse.to(device),
+        sizes=sizes_dev,
+        sizes_i32=sizes_dev.to(torch.int32).contiguous(),
+        valid_bits=words.to(device=device, dtype=torch.uint32),
+        prefix_tiles=prefix_tiles,
+        sparsity=sparsity,
+        topk=topk,
+        prefix_range=torch.arange(prefix_tiles, dtype=torch.int32, device=device),
+        all_tiles_range=torch.arange(ntiles, dtype=torch.int32, device=device),
+        bsr_row_starts=bsr_row_starts.to(device),
+        even_pair_query_tiles=torch.tensor(query_tiles, dtype=torch.long, device=device),
+        even_pair_restore=restore.to(device),
+        even_pair_counts=torch.tensor(row_counts, dtype=torch.int32, device=device),
     )
 
 
@@ -132,33 +153,45 @@ def h3_vsa_attention(q, k, v, gate, metadata, attention, *, backend="TRTLLM"):
     coarse = torch.matmul(scores.softmax(-1), vp).transpose(1, 2).to(q.dtype)
     prefix = metadata.prefix_tiles
     body_tiles = ntiles - prefix
-    topk = max(1, math.ceil((1 - metadata.sparsity) * body_tiles))
+    topk = metadata.topk
     selected_body = (
-        scores[:, :, prefix:, prefix:].topk(topk, dim=-1).indices.to(torch.int32) + prefix
+        scores[:, :, prefix:, prefix:]
+        .topk(topk, dim=-1, sorted=(backend == "CUTEDSL"))
+        .indices.to(torch.int32)
+        + prefix
     )
-    kv_valid_bits = metadata.valid_bits[None].expand(batch, -1).contiguous()
 
     if backend == "CUTEDSL":
-        indices = torch.zeros((batch, heads, ntiles, ntiles), dtype=torch.int32, device=device)
-        indices[:, :, :prefix, :] = torch.arange(ntiles, dtype=torch.int32, device=device)
-        indices[:, :, prefix:, :prefix] = torch.arange(prefix, dtype=torch.int32, device=device)
-        indices[:, :, prefix:, prefix : prefix + topk] = selected_body
-        counts = torch.full((batch, heads, ntiles), prefix + topk, dtype=torch.int32, device=device)
-        counts[:, :, :prefix] = ntiles
-        # The CuTe kernel shares a route count across each pair of query tiles. Duplicate
-        # boundary queries so dense and sparse groups each have an even tile count.
-        query_tiles_t = metadata.even_pair_query_tiles
+        # The CuTe kernel shares a route count across each pair of query tiles. Build
+        # paired rows directly so dense and sparse groups each have an even tile count.
+        prefix_paired = prefix + (prefix % 2)
+        body_paired = body_tiles + (body_tiles % 2)
+        paired_table = torch.zeros(
+            (batch, heads, prefix_paired + body_paired, ntiles), dtype=torch.int32, device=device
+        )
+        if prefix_paired > 0:
+            paired_table[:, :, :prefix_paired, :] = metadata.all_tiles_range
+        if prefix > 0:
+            paired_table[:, :, prefix_paired:, :prefix] = metadata.prefix_range
+        paired_body = (
+            selected_body
+            if body_tiles % 2 == 0
+            else torch.cat((selected_body, selected_body[:, :, -1:, :]), dim=2)
+        )
+        paired_table[:, :, prefix_paired:, prefix : prefix + topk] = paired_body
+        paired_counts = metadata.even_pair_counts.view(1, 1, -1).expand(batch, heads, -1)
         paired_routes = BlockSparseForwardInputs(
             q_block_size=64,
             kv_block_size=64,
             max_blocks_per_row=ntiles,
-            block_table=indices.index_select(2, query_tiles_t).contiguous(),
-            block_counts=counts.index_select(2, query_tiles_t).contiguous(),
-            kv_valid_bits=kv_valid_bits,
+            block_table=paired_table,
+            block_counts=paired_counts,
             variable_block_sizes=metadata.sizes_i32,
         )
         queries = (
-            qt.view(batch, ntiles, 64, heads, dim).index_select(1, query_tiles_t).flatten(1, 2)
+            qt.view(batch, ntiles, 64, heads, dim)
+            .index_select(1, metadata.even_pair_query_tiles)
+            .flatten(1, 2)
         )
         fine = execute_cute_block_sparse_attention(queries, kt, vt, paired_routes)
         fine = (
@@ -169,27 +202,18 @@ def h3_vsa_attention(q, k, v, gate, metadata, attention, *, backend="TRTLLM"):
     else:
         body_row_len = prefix + topk
         per_head = prefix * ntiles + body_tiles * body_row_len
-        prefix_starts = torch.arange(prefix, dtype=torch.int32, device=device) * ntiles
-        body_starts = (
-            prefix * ntiles
-            + torch.arange(body_tiles + 1, dtype=torch.int32, device=device) * body_row_len
-        )
-        row_starts = torch.cat((prefix_starts, body_starts), dim=0)
         head_offsets = (
             torch.arange(batch * heads, dtype=torch.int32, device=device).view(batch, heads, 1)
             * per_head
         )
-        block_indptr = (head_offsets + row_starts.view(1, 1, -1)).contiguous()
+        block_indptr = (head_offsets + metadata.bsr_row_starts.view(1, 1, -1)).contiguous()
         prefix_rows = (
-            torch.arange(ntiles, dtype=torch.int32, device=device)
-            .view(1, 1, 1, ntiles)
+            metadata.all_tiles_range.view(1, 1, 1, ntiles)
             .expand(batch, heads, prefix, ntiles)
             .reshape(batch, heads, -1)
         )
-        prefix_cols = (
-            torch.arange(prefix, dtype=torch.int32, device=device)
-            .view(1, 1, 1, prefix)
-            .expand(batch, heads, body_tiles, prefix)
+        prefix_cols = metadata.prefix_range.view(1, 1, 1, prefix).expand(
+            batch, heads, body_tiles, prefix
         )
         body_rows = torch.cat((prefix_cols, selected_body.sort(dim=-1).values), dim=-1).reshape(
             batch, heads, -1
@@ -201,7 +225,7 @@ def h3_vsa_attention(q, k, v, gate, metadata, attention, *, backend="TRTLLM"):
             max_blocks_per_row=ntiles,
             block_indptr=block_indptr,
             block_indices=block_indices,
-            kv_valid_bits=kv_valid_bits,
+            kv_valid_bits=metadata.valid_bits[None].expand(batch, -1).contiguous(),
             variable_block_sizes=metadata.sizes_i32,
         )
         fine = attention(

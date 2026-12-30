@@ -835,10 +835,7 @@ class BeamSharedPrefixFmha(PhasedFmha):
         """Whether this layer's attention module can use the library."""
         if not IS_FLASHINFER_AVAILABLE:
             return False
-        if (
-            getattr(attn, "is_mla_enable", False)
-            or getattr(attn, "sparse_params", None) is not None
-        ):
+        if getattr(attn, "is_mla_enable", False):
             return False
         if getattr(attn, "predicted_tokens_per_seq", 1) != 1:
             return False
@@ -899,7 +896,11 @@ class BeamSharedPrefixFmha(PhasedFmha):
             return False
         if forward_args.out_scale is not None or forward_args.output_sf is not None:
             return False
-        if forward_args.sparse_runtime_params.is_sparse():
+        sparse_runtime = getattr(forward_args, "sparse_runtime_params", None)
+        if (
+            sparse_runtime is not None
+            and sparse_runtime.is_sparse(has_context=False, has_generation=True)
+        ) or getattr(metadata, "num_sparse_topk", 0) > 0:
             return False
         if q.dtype not in (torch.bfloat16, torch.float16):
             return False

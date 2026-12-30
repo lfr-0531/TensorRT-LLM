@@ -22,11 +22,16 @@ from pydantic import Field as PydanticField
 
 from tensorrt_llm.llmapi.utils import StrictBaseModel
 
-from ..params import SparseAttnPrediction, SparseParams, SparseRuntimeParams
+from ..params import (
+    SparseAttnPrediction,
+    SparseParams,
+    SparseRuntimeParams,
+    validate_nonnegative_finite_threshold,
+)
 from ..timestep_phase import graph_phase_for_timestep
 
 if TYPE_CHECKING:
-    from ...interface import AttentionForwardArgs
+    from ...interface import AttentionForwardArgs, AttentionMetadata
 
 _RESERVED_FORMULA_KEYS = frozenset({"formula", "target_sparsity"})
 _SKIP_SOFTMAX_ALGORITHMS = frozenset({"skip_softmax", "softmax_skip"})
@@ -266,8 +271,12 @@ class SkipSoftmaxScheduler:
         threshold_scale_factor_decode: float = 0.0,
         disabled_until_timestep: Optional[float] = None,
     ):
-        self.threshold_scale_factor_prefill = threshold_scale_factor_prefill
-        self.threshold_scale_factor_decode = threshold_scale_factor_decode
+        self.threshold_scale_factor_prefill = validate_nonnegative_finite_threshold(
+            threshold_scale_factor_prefill, "threshold_scale_factor_prefill"
+        )
+        self.threshold_scale_factor_decode = validate_nonnegative_finite_threshold(
+            threshold_scale_factor_decode, "threshold_scale_factor_decode"
+        )
         self.disabled_until_timestep = disabled_until_timestep
 
     @staticmethod
@@ -375,7 +384,13 @@ class SkipSoftmaxScheduler:
             )
         if graph_phase == 0:
             return 0.0, 0.0
-        return self.threshold_scale_factor_prefill, self.threshold_scale_factor_decode
+        prefill = validate_nonnegative_finite_threshold(
+            self.threshold_scale_factor_prefill, "threshold_scale_factor_prefill"
+        )
+        decode = validate_nonnegative_finite_threshold(
+            self.threshold_scale_factor_decode, "threshold_scale_factor_decode"
+        )
+        return prefill, decode
 
     def get_runtime_params(
         self,
@@ -411,18 +426,26 @@ class SkipSoftmaxParams(SparseParams):
     def predict_sparse_attn(
         self,
         forward_args: "AttentionForwardArgs",
+        metadata: Optional["AttentionMetadata"] = None,
     ) -> Optional[SparseAttnPrediction]:
-        """Schedule skip-softmax thresholds for one attention call."""
+        """Schedule skip-softmax thresholds for the active phases of one call."""
         from ...interface import AttentionInputType
 
         prefill, decode = self.scheduler.resolve_thresholds(
             timestep=forward_args.timestep,
             graph_phase=forward_args.sparse_attn_phase,
         )
-        if forward_args.attention_input_type == AttentionInputType.context_only:
-            decode = 0.0
-        elif forward_args.attention_input_type == AttentionInputType.generation_only:
+        input_type = forward_args.attention_input_type
+        has_context = (
+            metadata is None or getattr(metadata, "num_contexts", 1) > 0
+        ) and input_type != AttentionInputType.generation_only
+        has_generation = (
+            metadata is None or getattr(metadata, "num_generations", 1) > 0
+        ) and input_type != AttentionInputType.context_only
+        if not has_context:
             prefill = 0.0
+        if not has_generation:
+            decode = 0.0
         if prefill <= 0.0 and decode <= 0.0:
             return None
         return SparseAttnPrediction(

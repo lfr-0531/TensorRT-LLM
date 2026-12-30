@@ -137,6 +137,12 @@ class TritonCustomMaskFmha(PhasedFmha):
             return False, "Custom-mask TRT-LLM attention only supports FP8 quantized KV cache."
         if forward_args.attention_sinks is not None:
             return False, "Custom-mask Triton attention does not support attention sinks."
+        sparse_runtime = getattr(forward_args, "sparse_runtime_params", None)
+        if (
+            sparse_runtime is not None
+            and sparse_runtime.is_sparse(has_context=True, has_generation=False)
+        ) or getattr(metadata, "num_sparse_topk", 0) > 0:
+            return False, "Custom-mask Triton attention does not support sparse attention."
         if (
             getattr(self.attn, "head_dim", 0) > 256
             and PositionEmbeddingType(self.attn.position_embedding_type).is_rope()

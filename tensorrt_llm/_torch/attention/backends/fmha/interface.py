@@ -21,7 +21,11 @@ from typing import TYPE_CHECKING, ClassVar, Optional, final
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs,
+    AttentionInputType,
+)
+from tensorrt_llm._torch.attention.backends.sparse.params import EMPTY_SPARSE_RUNTIME_PARAMS
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
@@ -37,6 +41,31 @@ class FmhaPhase(str, Enum):
 
     CONTEXT = "context"
     GENERATION = "generation"
+
+
+def resolve_active_phases(
+    metadata: "TrtllmAttentionMetadata",
+    forward_args: AttentionForwardArgs,
+    *,
+    phase: Optional[FmhaPhase] = None,
+) -> tuple[bool, bool]:
+    """Return ``(has_context, has_generation)`` for an FMHA support query."""
+    if phase == FmhaPhase.CONTEXT:
+        return True, False
+    if phase == FmhaPhase.GENERATION:
+        return False, True
+    input_type = getattr(forward_args, "attention_input_type", AttentionInputType.mixed)
+    num_contexts = getattr(metadata, "num_contexts", 1)
+    num_generations = getattr(metadata, "num_generations", 1)
+    has_context = (
+        not isinstance(num_contexts, int) or isinstance(num_contexts, bool) or num_contexts > 0
+    ) and input_type != AttentionInputType.generation_only
+    has_generation = (
+        not isinstance(num_generations, int)
+        or isinstance(num_generations, bool)
+        or num_generations > 0
+    ) and input_type != AttentionInputType.context_only
+    return has_context, has_generation
 
 
 @dataclass(frozen=True)
@@ -57,6 +86,10 @@ class Fmha(ABC):
 
     supports_skip_correction: ClassVar[bool] = False
     supports_block_sparse_inputs: ClassVar[bool] = False
+    supports_sparse_kv: ClassVar[bool] = False
+    supports_sparse_attn_indices: ClassVar[bool] = False
+    supports_skip_softmax: ClassVar[bool] = False
+    supports_spcompress: ClassVar[bool] = False
     supports_per_tensor_fp8: ClassVar[bool] = False
     supports_vc_attention: ClassVar[bool] = False
     supports_workspace_reclamation: bool = False
@@ -142,12 +175,48 @@ class Fmha(ABC):
         must also preserve the same result throughout each FMHA cache grid
         cell or add the relevant boundary to the grid's candidate list.
         """
+        sparse_runtime = getattr(forward_args, "sparse_runtime_params", EMPTY_SPARSE_RUNTIME_PARAMS)
+        if sparse_runtime is not EMPTY_SPARSE_RUNTIME_PARAMS:
+            if sparse_runtime.has_block_sparse_inputs() and not self.supports_block_sparse_inputs:
+                logger.debug(f"{type(self).__name__} does not support block-sparse inputs.")
+                return False
+            if sparse_runtime.has_sparse_kv() and not self.supports_sparse_kv:
+                logger.debug(f"{type(self).__name__} does not support sparse KV eviction.")
+                return False
+            if sparse_runtime.has_sparse_attn_indices() and not self.supports_sparse_attn_indices:
+                logger.debug(f"{type(self).__name__} does not support sparse attention indices.")
+                return False
+            if not self.supports_skip_softmax and (
+                sparse_runtime.threshold_scale_factor_prefill > 0.0
+                or sparse_runtime.threshold_scale_factor_decode > 0.0
+            ):
+                has_context_phase, has_generation_phase = resolve_active_phases(
+                    metadata, forward_args, phase=phase
+                )
+                if sparse_runtime.has_skip_softmax(
+                    has_context=has_context_phase,
+                    has_generation=has_generation_phase,
+                ):
+                    logger.debug(f"{type(self).__name__} does not support skip-softmax attention.")
+                    return False
+        num_sparse_topk = getattr(metadata, "num_sparse_topk", 0)
         if (
-            forward_args.sparse_runtime_params.block_sparse_inputs is not None
-            and not self.supports_block_sparse_inputs
+            isinstance(num_sparse_topk, int)
+            and not isinstance(num_sparse_topk, bool)
+            and num_sparse_topk > 0
+            and not self.supports_sparse_attn_indices
         ):
-            logger.debug(f"{type(self).__name__} does not support block-sparse inputs.")
+            logger.debug(f"{type(self).__name__} does not support sparse top-k attention metadata.")
             return False
+        attn_ref = getattr(self, "_attn_ref", None)
+        attn = attn_ref() if attn_ref is not None else None
+        if getattr(attn, "uses_spcompress", False) is True and not self.supports_spcompress:
+            has_context_phase, _ = resolve_active_phases(metadata, forward_args, phase=phase)
+            if has_context_phase:
+                logger.debug(
+                    f"{type(self).__name__} does not support spcompress context attention."
+                )
+                return False
         if (
             getattr(forward_args, "qk_fp8_per_tensor", False)
             or getattr(forward_args, "v_fp8_per_tensor", False)

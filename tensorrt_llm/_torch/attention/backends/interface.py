@@ -40,7 +40,8 @@ from ...pyexecutor.resource_manager import KVCacheManager
 from ...pyexecutor.trace_log_utils import log_tensor_size
 from ...utils import get_model_extra_attrs
 from .cpp_schema import cpp_field
-from .sparse.params import (SparseBackendForwardArgs, SparseMetadataParams,
+from .sparse.params import (EMPTY_SPARSE_RUNTIME_PARAMS,
+                            SparseBackendForwardArgs, SparseMetadataParams,
                             SparseRuntimeParams)
 
 try:
@@ -1206,8 +1207,7 @@ class AttentionForwardArgs:
     sparse_attn_phase: Optional[int] = None
 
     sparse_backend_args: Optional[SparseBackendForwardArgs] = None
-    sparse_runtime_params: SparseRuntimeParams = field(
-        default_factory=SparseRuntimeParams)
+    sparse_runtime_params: SparseRuntimeParams = EMPTY_SPARSE_RUNTIME_PARAMS
 
     @property
     def mask_type(self) -> int:

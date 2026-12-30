@@ -29,6 +29,7 @@ from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
+    CustomAttentionMask,
     PredefinedAttentionMask,
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import (
@@ -102,7 +103,6 @@ def test_select_non_mla_fmha_combines_supported_phases() -> None:
         ("support", "context", None),
         ("support", "context", FmhaPhase.CONTEXT),
         ("support", "context", FmhaPhase.GENERATION),
-        ("support", "generation", None),
         ("support", "generation", FmhaPhase.GENERATION),
     ]
 
@@ -128,7 +128,6 @@ def test_select_non_mla_fmha_checks_followup_support() -> None:
         ("support", "context", None),
         ("support", "context", FmhaPhase.CONTEXT),
         ("support", "context", FmhaPhase.GENERATION),
-        ("support", "followup", None),
         ("support", "followup", FmhaPhase.GENERATION),
     ]
 
@@ -616,7 +615,8 @@ def test_fmha_cache_separates_block_sparse_mode(block_sparse_first: bool) -> Non
         }
 
     assert selected == {False: dense_fmha, True: block_sparse_fmha}
-    assert len(manager._cache) == 2
+    # Only dense calls are cached; sparse calls bypass the selection cache.
+    assert len(manager._cache) == 1
 
 
 def test_fmha_cache_separates_dynamic_sparse_runtime_modes() -> None:
@@ -628,6 +628,8 @@ def test_fmha_cache_separates_dynamic_sparse_runtime_modes() -> None:
         events,
         support_predicate=lambda forward_args: forward_args.sparse_runtime_params.is_sparse(),
     )
+    sparse_fmha.supports_skip_softmax = True
+    sparse_fmha.supports_sparse_attn_indices = True
     dense_fmha = FakeFmha(
         attn,
         "dense",
@@ -704,7 +706,7 @@ def test_fmha_cache_separates_dynamic_sparse_runtime_modes() -> None:
         assert manager.select(attn, q, None, None, metadata, bsr_exact_args) is bsr_exact_fmha
         assert manager.select(attn, q, None, None, metadata, bsr_proxy_args) is bsr_proxy_fmha
 
-    assert len(manager._cache) == 5
+    assert len(manager._cache) == 1
 
 
 @pytest.mark.parametrize("deferred_first", [False, True])
@@ -912,12 +914,10 @@ def test_fmha_cache_sanity_check_accepts_equivalent_combined_fmha() -> None:
         ("support", "context", None),
         ("support", "context", FmhaPhase.CONTEXT),
         ("support", "context", FmhaPhase.GENERATION),
-        ("support", "generation", None),
         ("support", "generation", FmhaPhase.GENERATION),
         ("support", "context", None),
         ("support", "context", FmhaPhase.CONTEXT),
         ("support", "context", FmhaPhase.GENERATION),
-        ("support", "generation", None),
         ("support", "generation", FmhaPhase.GENERATION),
     ]
 
@@ -1193,3 +1193,379 @@ def test_manager_skips_an_unavailable_prepended_library() -> None:
 
     assert [type(lib) for lib in manager.fmha_libs] == registry
     assert [name for name, _ in checked] == ["Prepended", "First"]
+
+
+def test_phased_fmha_custom_mask_normalization_preserves_mutable_output_state() -> None:
+    from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
+
+    observed_gen_masks: list[tuple[object, object]] = []
+    fp8_sentinel = torch.empty((1,), dtype=torch.uint8)
+    should_raise = False
+
+    class _RecorderPhasedFmha(PhasedFmha):
+        REQUIRES_PAGED_KV = False
+
+        def _is_supported(self, q, k, v, metadata, forward_args, *, phase=None):
+            return True
+
+        def run_context(self, params):
+            return None
+
+        def run_generation(self, params):
+            observed_gen_masks.append((params.fwd.attention_mask, params.fwd.attention_mask_data))
+            params.fwd.output_gate_applied = True
+            params.fwd.output_fp8 = fp8_sentinel
+            if should_raise:
+                raise RuntimeError("boom")
+
+    attn = FakeAttention()
+    q = torch.empty((2, 4))
+    mask_data = torch.ones((1, 1), dtype=torch.bool)
+    forward_args = AttentionForwardArgs(
+        output=torch.empty_like(q),
+        attention_mask=CustomAttentionMask.CUSTOM,
+        attention_mask_data=mask_data,
+        attention_input_type=AttentionInputType.mixed,
+        is_fused_qkv=True,
+    )
+    metadata = SimpleNamespace(
+        num_contexts=1,
+        num_generations=1,
+        num_ctx_tokens=1,
+        beam_width=1,
+        is_cross=False,
+        is_spec_decoding_enabled=False,
+        tokens_per_block=64,
+        cache_indirection=None,
+        kv_cache_manager=None,
+        use_spec_decoding=False,
+        effective_workspace=None,
+        kv_lens_cuda_runtime=torch.tensor([1, 2], dtype=torch.int32),
+        prompt_lens_cuda_runtime=torch.tensor([1, 1], dtype=torch.int32),
+        kv_lens_runtime=torch.tensor([1, 2], dtype=torch.int32),
+        prompt_lens_cpu_runtime=torch.tensor([1, 1], dtype=torch.int32),
+        context_lens_cpu=torch.tensor([1], dtype=torch.int32),
+        max_past_kv_len=1,
+        max_context_q_len_override=None,
+        max_seq_len=4,
+    )
+
+    fmha = _RecorderPhasedFmha(attn)
+    fmha.forward(q, None, None, metadata, forward_args)
+    assert observed_gen_masks == [(PredefinedAttentionMask.CAUSAL, None)]
+    assert forward_args.attention_mask == CustomAttentionMask.CUSTOM
+    assert forward_args.attention_mask_data is mask_data
+    assert forward_args.output_gate_applied is True
+    assert forward_args.output_fp8 is fp8_sentinel
+
+    should_raise = True
+    with pytest.raises(RuntimeError, match="boom"):
+        fmha.forward(q, None, None, metadata, forward_args)
+    assert forward_args.attention_mask == CustomAttentionMask.CUSTOM
+    assert forward_args.attention_mask_data is mask_data
+
+
+def test_fmha_base_gates_all_sparse_capabilities_and_phase_scoped_skip_softmax() -> None:
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    dense = FakePhasedFmha(attn, {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "dense", events)
+    kv_only = FakePhasedFmha(attn, {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "kv", events)
+    kv_only.supports_sparse_kv = True
+    idx_only = FakePhasedFmha(attn, {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "idx", events)
+    idx_only.supports_sparse_attn_indices = True
+    skip_only = FakePhasedFmha(attn, {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "skip", events)
+    skip_only.supports_skip_softmax = True
+    sp_only = FakePhasedFmha(attn, {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "sp", events)
+    sp_only.supports_spcompress = True
+    manager.fmha_libs = [dense, kv_only, idx_only, skip_only, sp_only]
+
+    q = torch.empty((2, 4))
+    mixed_meta = _make_metadata(num_contexts=1, num_generations=1, num_ctx_tokens=1)
+    ctx_meta = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=2)
+
+    assert (
+        manager.select(
+            attn,
+            q,
+            None,
+            None,
+            ctx_meta,
+            AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                sparse_runtime_params=SparseRuntimeParams(sparse_kv_indices=torch.tensor([0])),
+            ),
+        )
+        is kv_only
+    )
+    assert (
+        manager.select(
+            attn,
+            q,
+            None,
+            None,
+            ctx_meta,
+            AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                sparse_runtime_params=SparseRuntimeParams(sparse_attn_indices=torch.tensor([0])),
+            ),
+        )
+        is idx_only
+    )
+    assert (
+        manager.select(
+            attn,
+            q,
+            None,
+            None,
+            _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=2, num_sparse_topk=8),
+            AttentionForwardArgs(attention_input_type=AttentionInputType.context_only),
+        )
+        is idx_only
+    )
+    attn.uses_spcompress = True
+    assert (
+        manager.select(
+            attn,
+            q,
+            None,
+            None,
+            ctx_meta,
+            AttentionForwardArgs(attention_input_type=AttentionInputType.context_only),
+        )
+        is sp_only
+    )
+    attn.uses_spcompress = False
+
+    # Prefill-only SkipSoftmax lets dense handle the generation phase of a mixed batch.
+    mixed_skip = manager.select(
+        attn,
+        q,
+        None,
+        None,
+        mixed_meta,
+        AttentionForwardArgs(
+            attention_input_type=AttentionInputType.mixed,
+            sparse_runtime_params=SparseRuntimeParams(threshold_scale_factor_prefill=500.0),
+        ),
+    )
+    assert isinstance(mixed_skip, CombinedFmha)
+    assert mixed_skip._get_context_impl() is skip_only
+    assert mixed_skip._get_generation_impl() is dense
+
+
+def test_select_non_mla_probes_later_phased_provider_for_remaining_phase() -> None:
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    ctx_fmha = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "ctx", events)
+    later_gen = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "gen", events)
+    manager.fmha_libs = [ctx_fmha, later_gen]
+    metadata = _make_metadata(num_contexts=1, num_generations=1, num_ctx_tokens=1)
+    selected = manager.select(
+        attn,
+        torch.empty((2, 4)),
+        None,
+        None,
+        metadata,
+        AttentionForwardArgs(attention_input_type=AttentionInputType.mixed),
+    )
+    assert isinstance(selected, CombinedFmha)
+    assert selected._get_context_impl() is ctx_fmha
+    assert selected._get_generation_impl() is later_gen
+
+
+def test_fmha_cache_separates_dense_key_dimensions_and_bypasses_sage() -> None:
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    attn.is_mla_enable = False
+    fmha = FakeFmha(attn, "fmha", events)
+    manager.fmha_libs = [fmha]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    q = torch.empty((1, 4))
+
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        manager.select(
+            attn,
+            q,
+            None,
+            None,
+            metadata,
+            AttentionForwardArgs(attention_input_type=AttentionInputType.context_only),
+        )
+        manager.select(
+            attn,
+            q,
+            None,
+            None,
+            metadata,
+            AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                attention_window_size=128,
+            ),
+        )
+        manager.select(
+            attn,
+            q,
+            None,
+            None,
+            metadata,
+            AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                attention_sinks=torch.zeros(1),
+            ),
+        )
+        manager.select(
+            attn,
+            q,
+            None,
+            None,
+            metadata,
+            AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                update_kv_cache=False,
+            ),
+        )
+        assert len(manager._cache) == 4
+
+        # SageAttention bypasses selection cache.
+        manager.select(
+            attn,
+            q,
+            None,
+            None,
+            metadata,
+            AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                sage_attn_num_elts_per_blk_q=64,
+            ),
+        )
+        assert len(manager._cache) == 4
+
+
+def test_flashinfer_sparse_mla_admission_checks_runtime_and_secondary_indices() -> None:
+    from tensorrt_llm._torch.attention.backends.fmha.flashinfer_sparse_mla import (
+        FlashInferSparseMlaFmha,
+    )
+    from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
+
+    attn = FakeAttention()
+    attn.is_mla_enable = True
+    attn.compress_ratio = 1
+    attn.sparse_params = SimpleNamespace(algorithm="dsa")
+    fmha = object.__new__(FlashInferSparseMlaFmha)
+    Fmha.__init__(fmha, attn)
+    q = torch.empty((2, 16 * 576), dtype=torch.bfloat16)
+    metadata = SimpleNamespace(
+        num_contexts=0,
+        num_generations=1,
+        num_ctx_tokens=0,
+        use_spec_decoding=False,
+        max_draft_tokens=0,
+        num_sparse_topk=0,
+    )
+    base_sparse = SparseRuntimeParams(
+        sparse_attn_indices=torch.zeros((2, 8), dtype=torch.int32),
+        sparse_attn_indices_block_size=1,
+    )
+    base_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.generation_only,
+        sparse_runtime_params=base_sparse,
+    )
+
+    assert fmha.is_supported(q, None, None, metadata, base_args)
+    assert not fmha.is_supported(q.to(torch.float16), None, None, metadata, base_args)
+    assert not fmha.is_supported(
+        q,
+        None,
+        None,
+        metadata,
+        AttentionForwardArgs(
+            attention_input_type=AttentionInputType.generation_only,
+            attention_sinks=torch.zeros(16),
+            sparse_runtime_params=base_sparse,
+        ),
+    )
+
+    # Compressed DeepSeek-V4 requires lowered secondary indices (sparse_attn_offsets) with block_size=0.
+    attn.sparse_params = SimpleNamespace(algorithm="deepseek_v4")
+    attn.compress_ratio = 4
+    assert not fmha.is_supported(q, None, None, metadata, base_args)
+    compressed_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.generation_only,
+        sparse_runtime_params=SparseRuntimeParams(
+            sparse_attn_indices=torch.zeros((2, 8), dtype=torch.int32),
+            sparse_attn_offsets=torch.zeros((2, 4), dtype=torch.int32),
+            sparse_attn_indices_block_size=0,
+        ),
+    )
+    assert fmha.is_supported(q, None, None, metadata, compressed_args)
+
+
+def test_fallback_fmha_admission_extra_page_size_and_mla_generation_skip_softmax() -> None:
+    from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+
+    attn = FakeAttention()
+    attn.is_mla_enable = False
+    attn.sparse_params = None
+    fmha = FallbackFmha(attn)
+    q = torch.empty((2, 128 * 12), dtype=torch.bfloat16)
+
+    # Extra KV page sizes (128 tokens) are supported for generation, rejected for paged prefill.
+    kv_128 = SimpleNamespace(trtllm_gen_extra_tokens_per_block=(128,))
+    meta = SimpleNamespace(
+        num_contexts=1,
+        num_generations=1,
+        num_ctx_tokens=1,
+        kv_cache_manager=kv_128,
+        use_paged_context_fmha=True,
+        tokens_per_block=128,
+        helix_position_offsets=None,
+        is_cross=False,
+        use_spec_decoding=False,
+        num_sparse_topk=0,
+    )
+    assert fmha.is_supported(
+        q,
+        None,
+        None,
+        meta,
+        AttentionForwardArgs(
+            attention_input_type=AttentionInputType.generation_only,
+            is_fused_qkv=True,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="128-token KV pages"):
+        fmha.is_supported(
+            q,
+            None,
+            None,
+            meta,
+            AttentionForwardArgs(
+                attention_input_type=AttentionInputType.context_only,
+                is_fused_qkv=True,
+            ),
+        )
+
+    # MLA generation rejects SkipSoftmax (no MLA decode SkipSoftmax kernel).
+    attn.is_mla_enable = True
+    mla_gen_meta = SimpleNamespace(
+        num_contexts=0,
+        num_generations=1,
+        num_ctx_tokens=0,
+        kv_cache_manager=SimpleNamespace(trtllm_gen_extra_tokens_per_block=()),
+        use_paged_context_fmha=False,
+        tokens_per_block=64,
+        helix_position_offsets=None,
+        is_cross=False,
+        use_spec_decoding=False,
+        num_sparse_topk=0,
+    )
+    assert not fmha.is_supported(
+        q,
+        None,
+        None,
+        mla_gen_meta,
+        AttentionForwardArgs(
+            attention_input_type=AttentionInputType.generation_only,
+            sparse_runtime_params=SparseRuntimeParams(threshold_scale_factor_decode=200.0),
+        ),
+    )

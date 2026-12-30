@@ -222,10 +222,7 @@ class GqaDecodeFmha(FlashInferTrtllmGenFmha):
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
         return (
-            attn.gqa_decode is not None
-            and not attn.is_mla_enable
-            and attn.sparse_params is None
-            and super()._is_available(attn)
+            attn.gqa_decode is not None and not attn.is_mla_enable and super()._is_available(attn)
         )
 
     @staticmethod

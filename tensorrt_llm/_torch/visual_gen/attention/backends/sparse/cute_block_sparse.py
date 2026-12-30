@@ -15,9 +15,9 @@
 
 """Shared CuTe DSL block-sparse attention executor for VisualGen algorithms.
 
-Consumes the algorithm-neutral ``BlockSparseForwardInputs`` contract (BSR or
-dense block table) so VisualGen algorithms (VSA, MiniMax-H3 VSA, etc.) share
-one route contract across both PrimTS and CuTe DSL kernels.
+Consumes dense block-table ``BlockSparseForwardInputs`` so VisualGen algorithms
+(VSA, MiniMax-H3 VSA, etc.) share one route carrier across both PrimTS and
+CuTe DSL kernels without runtime format conversions.
 """
 
 from __future__ import annotations
@@ -39,15 +39,15 @@ def execute_cute_block_sparse_attention(
     *,
     kernel_fn: Optional[Callable[..., tuple[torch.Tensor, torch.Tensor]]] = None,
 ) -> torch.Tensor:
-    """Run CuTe DSL block-sparse attention from shared ``BlockSparseForwardInputs``.
+    """Run CuTe DSL block-sparse attention from dense-table ``BlockSparseForwardInputs``.
 
     Args:
         q, k, v: VisualGen NHD tensors ``[B, S, H, D]`` with ``S % 64 == 0`` and
-            matching MHA shapes and dtypes.
-        block_sparse_inputs: Shared 64x64 exact block-sparse routes (table or BSR
-            format, without proxy summaries). When routes carry per-row variable
-            counts, query tiles must come in even-sized pairs that share a route
-            count per pair ``(2*i, 2*i+1)``.
+            matching MHA shapes, devices, and dtypes.
+        block_sparse_inputs: Shared 64x64 exact dense block-table routes without
+            proxy summaries or ``kv_valid_bits``. When routes carry per-row
+            variable ``block_counts``, query tiles must come in even-sized pairs
+            that share a route count per pair ``(2*i, 2*i+1)``.
         kernel_fn: Optional override for ``block_sparse_attn_from_indices_cute``.
 
     Returns:
@@ -64,6 +64,11 @@ def execute_cute_block_sparse_attention(
             "CuTe DSL block-sparse attention requires 4D [B, S, H, D] Q/K/V tensors "
             "with matching batch, head, and head_dim dimensions."
         )
+    if q.device != k.device or q.device != v.device:
+        raise ValueError(
+            "CuTe DSL block-sparse attention requires Q/K/V on the same device, "
+            f"got {q.device}, {k.device}, {v.device}."
+        )
     if q.dtype != k.dtype or q.dtype != v.dtype:
         raise ValueError(
             "CuTe DSL block-sparse attention requires matching Q/K/V dtypes, "
@@ -77,11 +82,25 @@ def execute_cute_block_sparse_attention(
             f"CuTe DSL block-sparse attention requires {_CUTE_BLOCK_SIZE}x{_CUTE_BLOCK_SIZE} "
             f"blocks, got {block_sparse_inputs.q_block_size}x{block_sparse_inputs.kv_block_size}."
         )
+    if block_sparse_inputs.sparse_format != "table":
+        raise ValueError(
+            "CuTe DSL block-sparse attention requires dense block-table routes "
+            f"(sparse_format='table'), got {block_sparse_inputs.sparse_format!r}."
+        )
     if block_sparse_inputs.use_proxy_routes:
         raise ValueError("CuTe DSL block-sparse attention does not support proxy summary routes.")
-    if q.shape[1] % _CUTE_BLOCK_SIZE != 0 or k.shape[1] % _CUTE_BLOCK_SIZE != 0:
+    if block_sparse_inputs.kv_valid_bits is not None:
         raise ValueError(
-            f"CuTe DSL block-sparse attention requires sequence lengths divisible by "
+            "CuTe DSL block-sparse attention uses variable_block_sizes rather than kv_valid_bits."
+        )
+    if (
+        q.shape[1] == 0
+        or k.shape[1] == 0
+        or q.shape[1] % _CUTE_BLOCK_SIZE != 0
+        or k.shape[1] % _CUTE_BLOCK_SIZE != 0
+    ):
+        raise ValueError(
+            f"CuTe DSL block-sparse attention requires positive sequence lengths divisible by "
             f"{_CUTE_BLOCK_SIZE}, got q={q.shape[1]} and k={k.shape[1]}."
         )
 
@@ -100,33 +119,76 @@ def execute_cute_block_sparse_attention(
     else:
         fn = kernel_fn
 
-    q2k_idx, q2k_num = block_sparse_inputs.to_dense_table()
     num_q_blocks = q.shape[1] // _CUTE_BLOCK_SIZE
     num_kv_blocks = k.shape[1] // _CUTE_BLOCK_SIZE
-    if q2k_idx.shape[:3] != (q.shape[0], q.shape[2], num_q_blocks):
+    expected_prefix = (q.shape[0], q.shape[2], num_q_blocks)
+    block_table = block_sparse_inputs.block_table
+    assert block_table is not None
+    if block_table.ndim != 4 or tuple(block_table.shape[:3]) != expected_prefix:
         raise ValueError(
-            "Block-sparse route dimensions must match [B, H, Q_blocks]: "
-            f"got {tuple(q2k_idx.shape[:3])}, expected {(q.shape[0], q.shape[2], num_q_blocks)}."
+            "Block-sparse route dimensions must match [B, H, Q_blocks, K]: "
+            f"got {tuple(block_table.shape)}, expected {(*expected_prefix, 'K')}."
         )
-    has_variable_counts = (
-        block_sparse_inputs.block_counts is not None or block_sparse_inputs.sparse_format == "bsr"
-    )
-    if has_variable_counts and num_q_blocks % 2 != 0:
+    if block_table.device != q.device:
         raise ValueError(
-            "CuTe DSL block-sparse attention shares route counts across query tile pairs "
-            "(2*i, 2*i+1) and requires an even number of query tiles for variable-count routes; "
-            f"got {num_q_blocks}."
+            f"block_table must be on the same device as Q ({q.device}), got {block_table.device}."
         )
+    if block_table.dtype != torch.int32:
+        raise ValueError(f"block_table must have dtype int32, got {block_table.dtype}.")
+    table_width = int(block_table.shape[-1])
+    if table_width <= 0 or table_width > num_kv_blocks:
+        raise ValueError(f"block_table width must be in [1, {num_kv_blocks}], got {table_width}.")
+    if (
+        block_sparse_inputs.max_blocks_per_row is not None
+        and block_sparse_inputs.max_blocks_per_row != table_width
+    ):
+        raise ValueError(
+            "max_blocks_per_row must match block_table width: "
+            f"got {block_sparse_inputs.max_blocks_per_row} vs {table_width}."
+        )
+    q2k_idx = block_table.contiguous()
+
+    block_counts = block_sparse_inputs.block_counts
+    if block_counts is None:
+        q2k_num = torch.full(expected_prefix, table_width, dtype=torch.int32, device=q.device)
+    else:
+        if num_q_blocks % 2 != 0:
+            raise ValueError(
+                "CuTe DSL block-sparse attention shares route counts across query tile pairs "
+                "(2*i, 2*i+1) and requires an even number of query tiles for variable-count "
+                f"routes; got {num_q_blocks}."
+            )
+        if tuple(block_counts.shape) != expected_prefix:
+            raise ValueError(
+                "block_counts must have shape [B, H, Q_blocks]: "
+                f"got {tuple(block_counts.shape)}, expected {expected_prefix}."
+            )
+        if block_counts.device != q.device:
+            raise ValueError(
+                f"block_counts must be on the same device as Q ({q.device}), "
+                f"got {block_counts.device}."
+            )
+        if block_counts.dtype != torch.int32:
+            raise ValueError(f"block_counts must have dtype int32, got {block_counts.dtype}.")
+        q2k_num = block_counts.contiguous()
 
     if block_sparse_inputs.variable_block_sizes is not None:
-        variable_block_sizes = block_sparse_inputs.variable_block_sizes.to(
-            device=q.device, dtype=torch.int32
-        )
+        variable_block_sizes = block_sparse_inputs.variable_block_sizes
+        if variable_block_sizes.device != q.device:
+            raise ValueError(
+                "variable_block_sizes must be on the same device as Q "
+                f"({q.device}), got {variable_block_sizes.device}."
+            )
+        if variable_block_sizes.dtype != torch.int32:
+            raise ValueError(
+                f"variable_block_sizes must have dtype int32, got {variable_block_sizes.dtype}."
+            )
         if variable_block_sizes.shape != (num_kv_blocks,):
             raise ValueError(
                 "variable_block_sizes must have shape [KV_blocks]: "
                 f"got {tuple(variable_block_sizes.shape)}, expected {(num_kv_blocks,)}."
             )
+        variable_block_sizes = variable_block_sizes.contiguous()
     else:
         variable_block_sizes = torch.full(
             (num_kv_blocks,), _CUTE_BLOCK_SIZE, dtype=torch.int32, device=q.device

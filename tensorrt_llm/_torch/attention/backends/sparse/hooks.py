@@ -11,7 +11,11 @@ from abc import ABC, abstractmethod
 from importlib import import_module
 from typing import TYPE_CHECKING, Optional
 
-from .params import EMPTY_SPARSE_RUNTIME_PARAMS, SparseRuntimeParams
+from .params import (
+    EMPTY_SPARSE_RUNTIME_PARAMS,
+    SparseRuntimeParams,
+    validate_nonnegative_finite_threshold,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -251,41 +255,143 @@ def prepare_sparse_runtime_params(
 
     kv_indices = kv_prediction.indices if kv_prediction is not None else None
     kv_offsets = kv_prediction.offsets if kv_prediction is not None else None
+    if (kv_indices is None) != (kv_offsets is None):
+        raise ValueError("SparseKVPrediction requires both indices and offsets when active")
+    if kv_indices is not None and kv_offsets is not None:
+        kv_indices_empty = kv_indices.numel() == 0
+        kv_offsets_empty = kv_offsets.numel() == 0
+        if kv_indices_empty != kv_offsets_empty:
+            raise ValueError(
+                "SparseKVPrediction indices and offsets must both be empty or both be nonempty"
+            )
+        if kv_indices_empty:
+            kv_indices = None
+            kv_offsets = None
 
     if attn_prediction is None:
+        if kv_indices is None:
+            return EMPTY_SPARSE_RUNTIME_PARAMS
         return SparseRuntimeParams(
             sparse_kv_indices=kv_indices,
             sparse_kv_offsets=kv_offsets,
         )
 
-    attn_indices = attn_prediction.indices
+    raw_attn_indices = attn_prediction.indices
+    attn_indices = raw_attn_indices
     attn_offsets = attn_prediction.offsets
-    has_attn_indices = attn_indices is not None or attn_offsets is not None
-    if attn_prediction.indices_block_size is not None:
-        indices_block_size = attn_prediction.indices_block_size
-    elif has_attn_indices:
-        indices_block_size = getattr(backend.sparse_params, "indices_block_size", 0)
+    secondary_indices = attn_prediction.secondary_indices
+    kv_lens = attn_prediction.kv_lens
+    aux_kv_cache_pool_ptr = attn_prediction.aux_kv_cache_pool_ptr
+    max_num_ctas_per_seq_kv = attn_prediction.max_num_ctas_per_seq_kv
+    block_sparse_inputs = attn_prediction.block_sparse_inputs
+    prefill_threshold = validate_nonnegative_finite_threshold(
+        attn_prediction.threshold_scale_factor_prefill,
+        "SparseAttnPrediction.threshold_scale_factor_prefill",
+    )
+    decode_threshold = validate_nonnegative_finite_threshold(
+        attn_prediction.threshold_scale_factor_decode,
+        "SparseAttnPrediction.threshold_scale_factor_decode",
+    )
+
+    if attn_offsets is not None and secondary_indices is not None:
+        raise ValueError("SparseAttnPrediction cannot specify both offsets and secondary_indices")
+    if raw_attn_indices is None and any(
+        value is not None
+        for value in (
+            attn_offsets,
+            secondary_indices,
+            attn_prediction.indices_block_size,
+            kv_lens,
+            aux_kv_cache_pool_ptr,
+            max_num_ctas_per_seq_kv,
+        )
+    ):
+        raise ValueError(
+            "SparseAttnPrediction index metadata (offsets, secondary_indices, "
+            "indices_block_size, kv_lens, aux_kv_cache_pool_ptr, max_num_ctas_per_seq_kv) "
+            "requires indices to be provided"
+        )
+
+    if attn_indices is not None:
+        indices_empty = attn_indices.numel() == 0
+        if attn_offsets is not None and (attn_offsets.numel() == 0) != indices_empty:
+            raise ValueError(
+                "SparseAttnPrediction indices and offsets must both be empty or both be nonempty"
+            )
+        if secondary_indices is not None and (secondary_indices.numel() == 0) != indices_empty:
+            raise ValueError(
+                "SparseAttnPrediction indices and secondary_indices must both be empty "
+                "or both be nonempty"
+            )
+        if indices_empty:
+            if kv_lens is not None and kv_lens.numel() > 0:
+                raise ValueError(
+                    "SparseAttnPrediction.kv_lens cannot be nonempty when indices are empty"
+                )
+            attn_indices = None
+            attn_offsets = None
+            secondary_indices = None
+            kv_lens = None
+            aux_kv_cache_pool_ptr = None
+            max_num_ctas_per_seq_kv = None
+        elif kv_lens is not None and kv_lens.numel() == 0:
+            raise ValueError(
+                "SparseAttnPrediction.kv_lens cannot be empty when indices are nonempty"
+            )
+
+    has_skip_softmax = prefill_threshold > 0.0 or decode_threshold > 0.0
+    if block_sparse_inputs is not None and (
+        kv_indices is not None or raw_attn_indices is not None or has_skip_softmax
+    ):
+        raise ValueError(
+            "SparseAttnPrediction.block_sparse_inputs cannot be combined with KV eviction, "
+            "index routes, or skip-softmax thresholds"
+        )
+    if secondary_indices is not None and (kv_indices is not None or has_skip_softmax):
+        raise ValueError(
+            "SparseAttnPrediction.secondary_indices cannot be combined with KV eviction "
+            "or skip-softmax thresholds"
+        )
+
+    if attn_indices is not None:
+        if secondary_indices is not None:
+            if attn_prediction.indices_block_size is not None:
+                raise ValueError(
+                    "SparseAttnPrediction.secondary_indices cannot be combined with "
+                    "indices_block_size"
+                )
+            indices_block_size = 0
+        elif attn_prediction.indices_block_size is not None:
+            indices_block_size = attn_prediction.indices_block_size
+        else:
+            indices_block_size = getattr(backend.sparse_params, "indices_block_size", 0)
+        if attn_offsets is not None and indices_block_size <= 0:
+            raise ValueError(
+                "SparseAttnPrediction with indices and offsets requires a positive "
+                "indices_block_size on the prediction or backend.sparse_params"
+            )
     else:
         indices_block_size = 0
 
+    if (
+        kv_indices is None
+        and attn_indices is None
+        and block_sparse_inputs is None
+        and not has_skip_softmax
+    ):
+        return EMPTY_SPARSE_RUNTIME_PARAMS
+
+    lowered_offsets = attn_offsets if attn_offsets is not None else secondary_indices
     return SparseRuntimeParams(
         sparse_kv_indices=kv_indices,
         sparse_kv_offsets=kv_offsets,
         sparse_attn_indices=attn_indices,
-        sparse_attn_offsets=attn_offsets,
+        sparse_attn_offsets=lowered_offsets,
         sparse_attn_indices_block_size=indices_block_size,
-        sparse_attn_kv_lens=attn_prediction.kv_lens,
-        aux_kv_cache_pool_ptr=attn_prediction.aux_kv_cache_pool_ptr,
-        max_num_ctas_per_seq_kv=attn_prediction.max_num_ctas_per_seq_kv,
-        block_sparse_inputs=attn_prediction.block_sparse_inputs,
-        threshold_scale_factor_prefill=(
-            attn_prediction.threshold_scale_factor_prefill
-            if attn_prediction.threshold_scale_factor_prefill is not None
-            else 0.0
-        ),
-        threshold_scale_factor_decode=(
-            attn_prediction.threshold_scale_factor_decode
-            if attn_prediction.threshold_scale_factor_decode is not None
-            else 0.0
-        ),
+        sparse_attn_kv_lens=kv_lens,
+        aux_kv_cache_pool_ptr=aux_kv_cache_pool_ptr,
+        max_num_ctas_per_seq_kv=max_num_ctas_per_seq_kv,
+        block_sparse_inputs=block_sparse_inputs,
+        threshold_scale_factor_prefill=prefill_threshold,
+        threshold_scale_factor_decode=decode_threshold,
     )

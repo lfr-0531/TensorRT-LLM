@@ -315,7 +315,48 @@ def test_block_sparse_support_is_phase_specific_and_paged_proxy_is_rejected(
         q, None, None, metadata, args, phase=FmhaPhase.GENERATION
     )
     assert not _supported
-    assert reason == "paged block-sparse attention only supports BSR or table exact routes"
+    assert reason == "paged block-sparse attention only supports BSR exact routes"
+
+    # Table routes and partial-block variable_block_sizes without kv_valid_bits are rejected.
+    table_inputs = BlockSparseForwardInputs(
+        q_block_size=64,
+        kv_block_size=64,
+        max_blocks_per_row=2,
+        block_table=torch.zeros((2, 1, 1, 2), dtype=torch.int32),
+    )
+    _set_block_sparse_inputs(args, table_inputs)
+    supported_table, reason_table = paged._is_supported_with_reason(
+        q, None, None, metadata, args, phase=FmhaPhase.GENERATION
+    )
+    assert not supported_table
+    assert reason_table == "paged block-sparse attention only supports BSR exact routes"
+
+    _attention, contiguous_case, q_c, k_c, v_c, meta_c, args_c = _contiguous_case()
+    monkeypatch.setattr(contiguous_case, "_common_unsupported_reason", Mock(return_value=None))
+    _set_block_sparse_inputs(args_c, table_inputs)
+    supported_c_table, reason_c_table = contiguous_case._is_supported_with_reason(
+        q_c, k_c, v_c, meta_c, args_c, phase=FmhaPhase.CONTEXT
+    )
+    assert not supported_c_table
+    assert reason_c_table == "PrimTS block-sparse only supports BSR and packed bitmask routes"
+
+    sizes_only_bsr = BlockSparseForwardInputs(
+        q_block_size=64,
+        kv_block_size=64,
+        max_blocks_per_row=2,
+        block_indptr=torch.tensor([[[0, 2]], [[2, 4]]], dtype=torch.int32),
+        block_indices=torch.tensor([0, 1, 0, 1], dtype=torch.int32),
+        variable_block_sizes=torch.tensor([64, 32, 64, 64], dtype=torch.int32),
+    )
+    _set_block_sparse_inputs(args_c, sizes_only_bsr)
+    supported_sizes_only, reason_sizes_only = contiguous_case._is_supported_with_reason(
+        q_c, k_c, v_c, meta_c, args_c, phase=FmhaPhase.CONTEXT
+    )
+    assert not supported_sizes_only
+    assert (
+        reason_sizes_only
+        == "PrimTS block-sparse requires kv_valid_bits when variable_block_sizes is set"
+    )
 
 
 @pytest.mark.cpu_only

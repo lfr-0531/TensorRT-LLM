@@ -246,9 +246,6 @@ class VSAPredictor:
                     kv_block_size=VSA_BLOCK_SIZE,
                     max_blocks_per_row=cur_topk,
                     block_table=topk_indices,
-                    kv_valid_bits=metadata.kv_valid_words.unsqueeze(0)
-                    .expand(batch_size, -1)
-                    .contiguous(),
                     variable_block_sizes=metadata.variable_block_sizes_i32,
                 )
 

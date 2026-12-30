@@ -409,7 +409,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             swa_indices, extra_indices = result
             return SparseAttnPrediction(
                 indices=swa_indices,
-                offsets=extra_indices,
+                secondary_indices=extra_indices,
                 kv_lens=kv_lens,
                 aux_kv_cache_pool_ptr=aux_kv_cache_pool_ptr,
             )

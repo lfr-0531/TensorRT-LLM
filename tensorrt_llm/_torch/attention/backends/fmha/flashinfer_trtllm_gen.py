@@ -532,7 +532,10 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
     def can_prewarm(self, config: FmhaPrewarmConfig) -> bool:
         """Check static phase eligibility without allocating request tensors."""
         attn = self.attn
-        if config.helix or self.serves_only_extra_page_sizes():
+        # Keep sparse-configured layers on lazy initialization so sparse-only
+        # models do not compile FlashInfer at startup; dense fallback phases
+        # still select this library lazily at runtime.
+        if config.helix or attn.sparse_params is not None or self.serves_only_extra_page_sizes():
             return False
         if (
             attn.position_embedding_type in (4, 5)
@@ -831,7 +834,10 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             or meta.num_sparse_topk > 0
         ):
             return False, "sparse attention."
-        if sparse_runtime.has_skip_softmax():
+        if sparse_runtime.has_skip_softmax(
+            has_context=has_context_phase and meta.num_contexts > 0,
+            has_generation=has_generation_phase and meta.num_generations > 0,
+        ):
             return False, "skip-softmax attention."
         if fwd.relative_attention_bias is not None:
             return False, "relative attention bias."

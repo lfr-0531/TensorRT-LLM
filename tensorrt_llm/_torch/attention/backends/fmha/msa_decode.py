@@ -47,6 +47,8 @@ class MsaDecodeFmha(PhasedFmha):
     the base class, which refuses it.
     """
 
+    supports_sparse_attn_indices = True
+
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
         # Where this layer's trtllm-gen scratch sits inside the shared
@@ -74,7 +76,11 @@ class MsaDecodeFmha(PhasedFmha):
         # claims its one phase and their partition of the phases is total. The
         # phase-less query asks for the whole step, which neither can serve
         # alone: a mixed step belongs to the two together through CombinedFmha.
-        return phase is FmhaPhase.GENERATION
+        if phase is not FmhaPhase.GENERATION:
+            return False
+        from ..sparse.minimax_m3.kernels.msa_utils import is_supported_msa_sparse_runtime
+
+        return is_supported_msa_sparse_runtime(self.attn, q, forward_args.sparse_runtime_params)
 
     def prepare_workspace(
         self,
@@ -85,7 +91,7 @@ class MsaDecodeFmha(PhasedFmha):
         forward_args: "AttentionForwardArgs",
         workspace: torch.Tensor,
     ) -> None:
-        if forward_args.sparse_runtime_params.sparse_attn_indices is not None:
+        if forward_args.sparse_runtime_params.has_sparse_attn_indices():
             # A sparse layer; the Triton kernel takes its split-K scratch from
             # the arena itself, sized by the grid it just chose.
             return
@@ -162,9 +168,10 @@ class MsaDecodeFmha(PhasedFmha):
         block_table = metadata.msa_block_table[row_first:row_last]
         seq_lens = metadata.msa_seq_lens_cuda[row_first:row_last]
 
-        kv_block_indexes = params.fwd.sparse_runtime_params.sparse_attn_indices
-        if kv_block_indexes is not None:
-            self._run_sparse(params, kv_block_indexes, block_table, seq_lens)
+        sparse_runtime = params.fwd.sparse_runtime_params
+        sparse_indices = getattr(sparse_runtime, "sparse_attn_indices", None)
+        if sparse_indices is not None and sparse_indices.numel() > 0:
+            self._run_sparse(params, sparse_indices, block_table, seq_lens)
         else:
             self._run_dense(params, block_table, seq_lens)
 

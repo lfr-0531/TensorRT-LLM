@@ -511,9 +511,12 @@ The main differences across backends:
 
 Each `TrtllmAttention` owns a per-instance `FmhaManager`. The manager builds
 the ordered list of internal FMHA libraries from the registry, performs
-phase-aware selection, and caches request-dependent selections. These are not
-separate attention backends. Check `fmha/registry.py` for the current libraries,
-defaults, and canonical order.
+phase-aware selection, and caches request-dependent selections for dense calls.
+Active sparse calls (`sparse_runtime_params.is_sparse()`) and SageAttention
+calls bypass the selection cache so per-call route geometry and kernel
+eligibility are always re-evaluated live. These are not separate attention
+backends. Check `fmha/registry.py` for the current libraries, defaults, and
+canonical order.
 
 `update_quant_config()` replaces the manager, rebuilding the library list and
 starting with an empty selection cache. `TrtllmAttention` prepares the complete
@@ -546,8 +549,10 @@ initialized during warmup.
 
 `FallbackFmha._is_supported()` accepts separate Q/K/V only for MLA, cross
 attention, or SageAttention; self-attention requires KV-cache updates. It rejects
-raw FP8 E4M3 query input and custom masks. Keep this admission contract aligned
-with the native `AttentionOp` input requirements.
+raw FP8 E4M3 query input and custom masks, except for the generation phase of
+non-MLA non-cross mixed custom-mask batches where `PhasedFmha` normalizes the
+generation phase to a causal mask. Keep this admission contract aligned with the
+native `AttentionOp` input requirements.
 
 `TLLM_FMHA_LIBS` controls the ordered selection. Dense PrimTS is opt-in because
 it may add host overhead; use `TLLM_FMHA_LIBS=+prims_ts` to add it to the
@@ -563,13 +568,17 @@ default membership and follow canonical registry order, while an exact list
 preserves the user-specified order. Each FMHA library exposes `is_available()`
 for module/static environment checks and `is_supported()` for per-forward
 request checks. `AttentionForwardArgs.sparse_runtime_params` is the sole
-per-call lowered sparse runtime carrier and defaults to an empty
-`SparseRuntimeParams()`. The core forward installs the predicted carrier in a new arguments object,
-leaving the caller's `sparse_runtime_params` unchanged. The carrier holds both flat `AttentionOp` parameters and optional
+per-call lowered sparse runtime carrier and defaults to the frozen
+`EMPTY_SPARSE_RUNTIME_PARAMS` singleton. Before FMHA dispatch, the core forward
+replaces `forward_args.sparse_runtime_params` with the freshly prepared frozen
+carrier for the current call without mutating any previous instance. The
+carrier holds both flat `AttentionOp` parameters and optional
 `BlockSparseForwardInputs` in its nested `block_sparse_inputs` field.
-`Fmha.is_supported()` rejects a request that carries routes for every library
-that does not declare `supports_block_sparse_inputs`, so no dense kernel can
-silently drop the routing semantics. Likewise a generation call whose
+`Fmha.is_supported()` centrally checks all declared sparse capability flags
+(`supports_block_sparse_inputs`, `supports_sparse_kv`,
+`supports_sparse_attn_indices`, `supports_skip_softmax`, `supports_spcompress`)
+against the active runtime state and `metadata.num_sparse_topk`, so no dense
+kernel can silently drop sparse routing semantics. Likewise a generation call whose
 QK-norm / RoPE / KV-append prologue the attention module deferred
 (`AttentionForwardArgs.kv_append.fold`, query = raw QKV projection) reaches only
 libraries that declare `supports_deferred_prologue`.

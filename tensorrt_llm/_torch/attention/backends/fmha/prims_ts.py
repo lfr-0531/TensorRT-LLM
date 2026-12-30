@@ -309,7 +309,16 @@ class PrimsTSFmha(PhasedFmha):
         if fwd.output_sf is not None or fwd.out_scale is not None:
             return False, "quantized attention output is not supported."
 
-        if sparse_runtime_params.is_sparse():
+        input_type = fwd.attention_input_type
+        has_context_phase = (
+            int(meta.num_contexts) > 0 and input_type != AttentionInputType.generation_only
+        )
+        has_generation_phase = (
+            int(meta.num_generations) > 0 and input_type != AttentionInputType.context_only
+        )
+        if sparse_runtime_params.is_sparse(
+            has_context=has_context_phase, has_generation=has_generation_phase
+        ):
             return False, "sparse attention is not supported."
         if meta.num_sparse_topk > 0:
             return False, "sparse attention metadata is not supported."

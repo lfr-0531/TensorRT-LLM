@@ -297,7 +297,6 @@ def test_sparse_attn_predict_populates_all_typed_fields_without_mutating_caller(
     indices = torch.tensor([2], dtype=torch.int32)
     offsets = torch.tensor([0, 1], dtype=torch.int32)
     kv_lens = torch.tensor([4], dtype=torch.int32)
-    block_sparse_inputs = _make_block_sparse_inputs()
     attention.sparse_kv_predict = Mock(return_value=None)
     attention.sparse_attn_predict = Mock(
         return_value=SparseAttnPrediction(
@@ -309,7 +308,6 @@ def test_sparse_attn_predict_populates_all_typed_fields_without_mutating_caller(
             max_num_ctas_per_seq_kv=8,
             threshold_scale_factor_prefill=250.0,
             threshold_scale_factor_decode=125.0,
-            block_sparse_inputs=block_sparse_inputs,
         )
     )
     q = torch.empty((1, 4))
@@ -330,9 +328,21 @@ def test_sparse_attn_predict_populates_all_typed_fields_without_mutating_caller(
     assert runtime_params.max_num_ctas_per_seq_kv == 8
     assert runtime_params.threshold_scale_factor_prefill == 250.0
     assert runtime_params.threshold_scale_factor_decode == 125.0
-    assert runtime_params.block_sparse_inputs is block_sparse_inputs
+    assert runtime_params.block_sparse_inputs is None
     assert runtime_params.has_skip_softmax()
     attention.sparse_attn_predict.assert_called_once_with(q, k, v, metadata, forward_args)
+
+    # Secondary indices lower onto sparse_attn_offsets with block_size=0.
+    secondary_indices = torch.tensor([[1]], dtype=torch.int32)
+    attention.sparse_attn_predict = Mock(
+        return_value=SparseAttnPrediction(
+            indices=indices,
+            secondary_indices=secondary_indices,
+        )
+    )
+    lowered_secondary = prepare_sparse_runtime_params(attention, q, k, v, metadata, forward_args)
+    assert lowered_secondary.sparse_attn_offsets is secondary_indices
+    assert lowered_secondary.sparse_attn_indices_block_size == 0
 
     # Reusing forward_args across layers must never leak stale per-layer fields.
     forward_args.sparse_runtime_params = runtime_params
@@ -340,6 +350,7 @@ def test_sparse_attn_predict_populates_all_typed_fields_without_mutating_caller(
         return_value=SparseAttnPrediction(indices=indices, aux_kv_cache_pool_ptr=None)
     )
     cleared = prepare_sparse_runtime_params(attention, q, k, v, metadata, forward_args)
+    assert cleared.sparse_attn_offsets is None
     assert cleared.aux_kv_cache_pool_ptr is None
     assert cleared.max_num_ctas_per_seq_kv is None
     assert cleared.sparse_attn_kv_lens is None
@@ -359,6 +370,44 @@ def test_sparse_attn_predict_populates_all_typed_fields_without_mutating_caller(
     assert dense_fallback.threshold_scale_factor_decode == 0.0
 
 
+def test_prepare_sparse_runtime_params_rejects_conflicting_route_combinations() -> None:
+    attention = TrtllmAttention.__new__(TrtllmAttention)
+    attention.sparse_params = _StubSparseParams()
+    attention.sparse_kv_predict = Mock(return_value=None)
+    q = torch.empty((1, 4))
+    block_sparse_inputs = _make_block_sparse_inputs()
+
+    attention.sparse_attn_predict = Mock(
+        return_value=SparseAttnPrediction(
+            indices=torch.tensor([0], dtype=torch.int32),
+            block_sparse_inputs=block_sparse_inputs,
+        )
+    )
+    with pytest.raises(ValueError, match="block_sparse_inputs cannot be combined"):
+        prepare_sparse_runtime_params(attention, q, None, None, Mock(), AttentionForwardArgs())
+
+    # Parameter-driven sparse_params prediction + precomputed sparse_backend_args routes must fail loudly.
+    attention.sparse_params = SkipSoftmaxParams(
+        scheduler=SkipSoftmaxScheduler(threshold_scale_factor_prefill=500.0)
+    )
+    attention.sparse_attn_predict = TrtllmAttention.sparse_attn_predict.__get__(
+        attention, TrtllmAttention
+    )
+    with pytest.raises(ValueError, match="Cannot combine precomputed sparse_backend_args routes"):
+        prepare_sparse_runtime_params(
+            attention,
+            q,
+            None,
+            None,
+            SimpleNamespace(num_contexts=1, num_generations=0),
+            AttentionForwardArgs(
+                sparse_backend_args=SparseBackendForwardArgs(
+                    block_sparse_inputs=block_sparse_inputs
+                )
+            ),
+        )
+
+
 def test_skip_softmax_predict_is_phase_aware_and_dense_returns_empty_singleton() -> None:
     attention = TrtllmAttention.__new__(TrtllmAttention)
     attention.sparse_params = SkipSoftmaxParams(
@@ -368,87 +417,82 @@ def test_skip_softmax_predict_is_phase_aware_and_dense_returns_empty_singleton()
         )
     )
     q = torch.empty((1, 4))
+    ctx_metadata = SimpleNamespace(num_contexts=1, num_generations=0)
+    gen_metadata = SimpleNamespace(num_contexts=0, num_generations=1)
     ctx_params = prepare_sparse_runtime_params(
         attention,
         q,
         None,
         None,
-        Mock(),
+        ctx_metadata,
         AttentionForwardArgs(attention_input_type=AttentionInputType.context_only),
     )
     assert ctx_params.threshold_scale_factor_prefill == 500.0
     assert ctx_params.threshold_scale_factor_decode == 0.0
     assert ctx_params.has_skip_softmax()
+    assert ctx_params.has_skip_softmax(has_context=True, has_generation=False)
+    assert not ctx_params.has_skip_softmax(has_context=False, has_generation=True)
+
+    # Generation-only metadata with mixed attention_input_type still sees only generation phase.
+    gen_only_mixed = prepare_sparse_runtime_params(
+        attention,
+        q,
+        None,
+        None,
+        gen_metadata,
+        AttentionForwardArgs(attention_input_type=AttentionInputType.mixed),
+    )
+    assert gen_only_mixed is EMPTY_SPARSE_RUNTIME_PARAMS
 
     gen_params = prepare_sparse_runtime_params(
         attention,
         q,
         None,
         None,
-        Mock(),
+        gen_metadata,
         AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only),
     )
     assert gen_params is EMPTY_SPARSE_RUNTIME_PARAMS
     assert not gen_params.is_sparse()
 
 
-def test_block_sparse_forward_inputs_bsr_and_dense_table_round_trip() -> None:
-    mask = torch.tensor(
-        [[[[True, False, True], [False, True, False], [True, True, True]]]],
-        dtype=torch.bool,
-    )
-    from_mask = BlockSparseForwardInputs.from_block_mask(
-        mask,
-        q_block_size=64,
-        kv_block_size=64,
-    )
-    assert from_mask.sparse_format == "bsr"
-    assert from_mask.max_blocks_per_row == 3
-
-    table, counts = from_mask.to_dense_table()
-    assert counts.tolist() == [[[2, 1, 3]]]
-    assert table[0, 0, 0, :2].tolist() == [0, 2]
-    assert table[0, 0, 1, :1].tolist() == [1]
-    assert table[0, 0, 2, :3].tolist() == [0, 1, 2]
-
-    k_summary = torch.ones((1, 1, 3, 4))
-    v_summary = torch.full((1, 1, 3, 4), 2.0)
-    table_carrier = BlockSparseForwardInputs(
-        q_block_size=64,
-        kv_block_size=64,
-        max_blocks_per_row=3,
-        block_table=table,
-        block_counts=counts,
-        k_summary=k_summary,
-        v_summary=v_summary,
-    )
-    assert table_carrier.sparse_format == "table"
-    bsr_carrier = table_carrier.to_bsr()
-    assert bsr_carrier.sparse_format == "bsr"
-    assert bsr_carrier.k_summary is k_summary
-    assert bsr_carrier.v_summary is v_summary
-    assert torch.equal(bsr_carrier.block_indptr, from_mask.block_indptr)
-    assert torch.equal(bsr_carrier.block_indices, from_mask.block_indices)
-
-    # Counts exceeding width clamp safely, and empty Q blocks produce valid indptr shape [B, H, 1].
-    over_count_bsr = BlockSparseForwardInputs(
+def test_block_sparse_forward_inputs_formats_and_validation() -> None:
+    bsr = BlockSparseForwardInputs(
         q_block_size=64,
         kv_block_size=64,
         max_blocks_per_row=2,
-        block_table=torch.tensor([[[[1, 0]]]], dtype=torch.int32),
-        block_counts=torch.tensor([[[9]]], dtype=torch.int32),
-    ).to_bsr()
-    assert over_count_bsr.block_indptr.tolist() == [[[0, 2]]]
-    assert over_count_bsr.block_indices.tolist() == [0, 1]
+        block_indptr=torch.tensor([[[0, 2]]], dtype=torch.int32),
+        block_indices=torch.tensor([0, 1], dtype=torch.int32),
+    )
+    assert bsr.sparse_format == "bsr"
+    assert not bsr.use_proxy_routes
 
-    empty_bsr = BlockSparseForwardInputs(
+    table = BlockSparseForwardInputs(
         q_block_size=64,
         kv_block_size=64,
         max_blocks_per_row=2,
-        block_table=torch.empty((1, 2, 0, 2), dtype=torch.int32),
-    ).to_bsr()
-    assert empty_bsr.block_indptr.shape == (1, 2, 1)
-    assert empty_bsr.block_indices.numel() == 0
+        block_table=torch.zeros((1, 1, 2, 2), dtype=torch.int32),
+        block_counts=torch.full((1, 1, 2), 2, dtype=torch.int32),
+    )
+    assert table.sparse_format == "table"
+
+    with pytest.raises(ValueError, match="exactly one"):
+        BlockSparseForwardInputs(q_block_size=64, kv_block_size=64)
+
+    with pytest.raises(ValueError, match="positive"):
+        BlockSparseForwardInputs(
+            q_block_size=0,
+            kv_block_size=64,
+            exact_block_bits=torch.zeros((1, 1), dtype=torch.uint32),
+        )
+
+    with pytest.raises(ValueError, match="k_summary and v_summary"):
+        BlockSparseForwardInputs(
+            q_block_size=64,
+            kv_block_size=64,
+            exact_block_bits=torch.zeros((1, 1), dtype=torch.uint32),
+            k_summary=torch.zeros((1, 1, 1, 4)),
+        )
 
 
 def test_attention_forward_args_default_to_empty_sparse_runtime_params() -> None:

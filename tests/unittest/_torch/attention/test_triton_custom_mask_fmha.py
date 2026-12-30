@@ -25,6 +25,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     CustomAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm.quantization.mode import QuantMode
 
 
@@ -80,3 +81,67 @@ def test_custom_mask_quantized_context_support(
         )
         is supported
     )
+
+
+@pytest.mark.parametrize(
+    "sparse_runtime,num_sparse_topk,expected",
+    [
+        (SparseRuntimeParams(), 0, True),
+        (
+            SparseRuntimeParams(
+                sparse_kv_indices=torch.tensor([0], dtype=torch.int32),
+                sparse_kv_offsets=torch.tensor([0, 1], dtype=torch.int32),
+            ),
+            0,
+            False,
+        ),
+        (
+            SparseRuntimeParams(sparse_attn_indices=torch.tensor([[0]], dtype=torch.int32)),
+            0,
+            False,
+        ),
+        (SparseRuntimeParams(threshold_scale_factor_prefill=500.0), 0, False),
+        (SparseRuntimeParams(threshold_scale_factor_decode=500.0), 0, True),
+        (SparseRuntimeParams(), 64, False),
+    ],
+    ids=[
+        "dense",
+        "sparse_kv_eviction",
+        "sparse_attn_indices",
+        "skip_softmax_prefill",
+        "skip_softmax_decode_only_inactive_in_context",
+        "num_sparse_topk",
+    ],
+)
+def test_custom_mask_rejects_active_sparse_context_predictions(
+    sparse_runtime: SparseRuntimeParams,
+    num_sparse_topk: int,
+    expected: bool,
+) -> None:
+    attn = FakeAttention()
+    attn.quant_mode = int(QuantMode(0))
+    fmha = TritonCustomMaskFmha(attn)
+    metadata = SimpleNamespace(
+        num_contexts=1,
+        num_generations=0,
+        num_sparse_topk=num_sparse_topk,
+        is_cross=False,
+        kv_cache_block_offsets=object(),
+        kv_layout="HND",
+        kv_cache_manager=None,
+    )
+    forward_args = AttentionForwardArgs(
+        output=torch.empty((1, attn.head_dim), dtype=torch.bfloat16),
+        attention_mask=CustomAttentionMask.CUSTOM,
+        attention_mask_data=torch.ones((1, 1), dtype=torch.bool),
+        is_fused_qkv=True,
+        sparse_runtime_params=sparse_runtime,
+    )
+    q = torch.empty((1, 3 * attn.head_dim), dtype=torch.bfloat16)
+    assert fmha.is_supported(q, None, None, metadata, forward_args, phase=FmhaPhase.CONTEXT) is (
+        expected
+    )
+    supported, _ = fmha._check_support_with_reason(
+        q, None, None, metadata, forward_args, phase=FmhaPhase.CONTEXT
+    )
+    assert supported is expected

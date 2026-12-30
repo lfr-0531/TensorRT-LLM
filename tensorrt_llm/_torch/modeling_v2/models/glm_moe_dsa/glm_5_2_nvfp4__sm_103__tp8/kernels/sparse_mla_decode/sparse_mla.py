@@ -240,6 +240,9 @@ def request_ineligibility(
         sparse.sparse_attn_kv_lens is not None
         or sparse.aux_kv_cache_pool_ptr is not None
         or sparse.sparse_kv_indices is not None
+        or sparse.sparse_attn_offsets is not None
+        or sparse.max_num_ctas_per_seq_kv is not None
+        or sparse.sparse_attn_indices_block_size not in (0, 1)
     ):
         return "dynamic or auxiliary-pool sparse attention"
     # KV lengths per generation sequence, this step's rows included. Under the
@@ -256,6 +259,8 @@ def request_ineligibility(
 
 class SparseMlaDecodeFmha(Fmha):
     """Generation-only sparse MLA library for GLM DSA layers with an FP8 cache."""
+
+    supports_sparse_attn_indices = True
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:

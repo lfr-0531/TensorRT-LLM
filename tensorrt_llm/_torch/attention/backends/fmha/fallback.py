@@ -34,8 +34,12 @@ from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 
-from ..sparse.params import SparseRuntimeParams
-from .interface import FmhaPhase
+from ..sparse.params import (
+    EMPTY_SPARSE_RUNTIME_PARAMS,
+    SparseRuntimeParams,
+    validate_nonnegative_finite_threshold,
+)
+from .interface import FmhaPhase, resolve_active_phases
 from .phased import FmhaParams, PhasedFmha
 
 if TYPE_CHECKING:
@@ -57,11 +61,21 @@ def _legacy_forward_args(
         name: arguments[name] for name in _SPARSE_ARG_NAMES if arguments.get(name) is not None
     }
     sparse.setdefault("sparse_attn_indices_block_size", 1)
+    prefill_threshold = arguments.get("skip_softmax_threshold_scale_factor_prefill")
+    decode_threshold = arguments.get("skip_softmax_threshold_scale_factor_decode")
     sparse["threshold_scale_factor_prefill"] = (
-        arguments.get("skip_softmax_threshold_scale_factor_prefill") or 0.0
+        0.0
+        if prefill_threshold is None
+        else validate_nonnegative_finite_threshold(
+            prefill_threshold, name="skip_softmax_threshold_scale_factor_prefill"
+        )
     )
     sparse["threshold_scale_factor_decode"] = (
-        arguments.get("skip_softmax_threshold_scale_factor_decode") or 0.0
+        0.0
+        if decode_threshold is None
+        else validate_nonnegative_finite_threshold(
+            decode_threshold, name="skip_softmax_threshold_scale_factor_decode"
+        )
     )
     values = {
         name: arguments[name] for name in _FORWARD_ARG_NAMES if arguments.get(name) is not None
@@ -86,6 +100,10 @@ class FallbackFmha(PhasedFmha):
     # no Role.KEY buffer from which to query a dense block extent.
     NEEDS_BLOCK_EXTENT = False
     supports_skip_correction = True
+    supports_sparse_kv = True
+    supports_sparse_attn_indices = True
+    supports_skip_softmax = True
+    supports_spcompress = True
     supports_workspace_reclamation = True
     supports_variable_window = True
 
@@ -268,7 +286,12 @@ class FallbackFmha(PhasedFmha):
         # has a context phase is part of the FMHA cache key
         # (``context_batch_size``), so the admitted result cannot be reused
         # for a context batch.
-        if metadata.num_contexts > 0:
+        if (
+            metadata.num_contexts > 0
+            and phase != FmhaPhase.GENERATION
+            and getattr(forward_args, "attention_input_type", None)
+            != AttentionInputType.generation_only
+        ):
             # Extra page sizes are supported by TRTLLM-Gen, not the thop
             # paged-context kernel. Refuse before the kernel can read KV.
             extra_page_sizes = getattr(
@@ -276,7 +299,6 @@ class FallbackFmha(PhasedFmha):
             )
             if (
                 extra_page_sizes
-                and phase != FmhaPhase.GENERATION
                 and metadata.use_paged_context_fmha
                 and metadata.tokens_per_block in extra_page_sizes
             ):
@@ -305,8 +327,17 @@ class FallbackFmha(PhasedFmha):
             return False
         if q is not None and q.dtype == torch.float8_e4m3fn:
             return False
-        if forward_args.attention_mask == CustomAttentionMask.CUSTOM:
+        if forward_args.attention_mask == CustomAttentionMask.CUSTOM and (
+            phase != FmhaPhase.GENERATION or metadata.is_cross or self.attn.is_mla_enable
+        ):
             return False
+        sparse_runtime = getattr(forward_args, "sparse_runtime_params", EMPTY_SPARSE_RUNTIME_PARAMS)
+        if sparse_runtime is not EMPTY_SPARSE_RUNTIME_PARAMS and self.attn.is_mla_enable:
+            _, has_gen_phase = resolve_active_phases(metadata, forward_args, phase=phase)
+            if has_gen_phase and sparse_runtime.has_skip_softmax(
+                has_context=False, has_generation=True
+            ):
+                return False
         if not (
             self.attn.is_mla_enable
             or forward_args.is_fused_qkv

@@ -303,7 +303,9 @@ class QKNormRoPEAttention(Attention):
                          if use_mrope else None)
         gqa_decode = (self.attn.gqa_decode_fmha
                       if attn_metadata is not None else None)
-        if gqa_decode is not None and qkv.dtype == torch.bfloat16:
+        if (gqa_decode is not None and self.attn.sparse_params is None
+                and self.sparse_attn_hooks is None
+                and qkv.dtype == torch.bfloat16):
             plan = gqa_decode.kv_append_plan(attn_metadata, qkv.shape[0])
             # The split-KV decode kernel runs the prologue itself when it takes
             # the call; it always applies the gate, so the gate is offered.

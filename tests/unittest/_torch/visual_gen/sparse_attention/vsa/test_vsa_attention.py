@@ -174,10 +174,9 @@ def test_vsa_predictor_produces_table_block_sparse_inputs_for_cutedsl() -> None:
     block_sparse_inputs = inputs.block_sparse_inputs
     assert isinstance(block_sparse_inputs, BlockSparseForwardInputs)
     assert block_sparse_inputs.sparse_format == "table"
-    assert block_sparse_inputs.kv_valid_bits.is_contiguous()
-    q2k_idx, q2k_num = block_sparse_inputs.to_dense_table()
-    assert torch.equal(q2k_idx, block_sparse_inputs.block_table)
-    assert q2k_num.tolist() == [[[2, 2]], [[2, 2]]]
+    assert block_sparse_inputs.kv_valid_bits is None
+    assert block_sparse_inputs.block_table is not None
+    assert block_sparse_inputs.block_table.shape == (2, 1, 2, 2)
     assert block_sparse_inputs.variable_block_sizes is metadata.variable_block_sizes_i32
 
 
@@ -283,6 +282,47 @@ def test_execute_cute_block_sparse_attention_validates_invariants() -> None:
                 max_blocks_per_row=1,
                 block_table=table,
                 variable_block_sizes=torch.tensor([64], dtype=torch.int32),
+            ),
+            kernel_fn=fake_kernel,
+        )
+    with pytest.raises(ValueError, match="sparse_format='table'"):
+        execute_cute_block_sparse_attention(
+            q,
+            q,
+            q,
+            BlockSparseForwardInputs(
+                q_block_size=64,
+                kv_block_size=64,
+                max_blocks_per_row=1,
+                block_indptr=torch.zeros((1, 2, 3), dtype=torch.int32),
+                block_indices=torch.zeros((0,), dtype=torch.int32),
+            ),
+            kernel_fn=fake_kernel,
+        )
+    with pytest.raises(ValueError, match="kv_valid_bits"):
+        execute_cute_block_sparse_attention(
+            q,
+            q,
+            q,
+            BlockSparseForwardInputs(
+                q_block_size=64,
+                kv_block_size=64,
+                max_blocks_per_row=1,
+                block_table=table,
+                kv_valid_bits=torch.ones((1, 4), dtype=torch.uint32),
+            ),
+            kernel_fn=fake_kernel,
+        )
+    with pytest.raises(ValueError, match="max_blocks_per_row"):
+        execute_cute_block_sparse_attention(
+            q,
+            q,
+            q,
+            BlockSparseForwardInputs(
+                q_block_size=64,
+                kv_block_size=64,
+                max_blocks_per_row=2,
+                block_table=table,
             ),
             kernel_fn=fake_kernel,
         )

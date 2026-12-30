@@ -787,8 +787,8 @@ def test_nvfp4_attention_reads_the_selected_rows_dequantized():
             layer_idx=layer,
             _nvfp4_mla_kv_scale_quant_orig=torch.tensor([0.5], device="cuda"),
         )
-        args = SimpleNamespace(sparse_runtime_params=SimpleNamespace(aux_kv_cache_pool_ptr=0))
-        indices = DSATrtllmAttention._sparse_offload_arena_indices(backend, topk, metadata, args)
+        prediction = DSATrtllmAttention._sparse_offload_arena_indices(backend, topk, metadata)
+        indices = prediction.indices
 
         descriptor = state.layers[layer]
         data = descriptor.data_buffer_index
@@ -820,7 +820,7 @@ def test_nvfp4_attention_reads_the_selected_rows_dequantized():
             NVFP4_RESIDUAL_DIM,
             TOPK,
         )
-        assert args.sparse_runtime_params.aux_kv_cache_pool_ptr == state.nvfp4_scratch.data_ptr()
+        assert prediction.aux_kv_cache_pool_ptr == state.nvfp4_scratch.data_ptr()
         torch.testing.assert_close(indices, compact)
         scratch = state.nvfp4_scratch[0].view(torch.uint8)
         assert torch.equal(scratch[valid], reference[0].view(torch.uint8)[valid])
@@ -1008,7 +1008,6 @@ def test_shared_layer_prefetch_preserves_history(monkeypatch, dtype, capture, ex
     observed = torch.empty(
         (NUM_LAYERS, len(arenas[0]), num_requests, TOPK, 3), dtype=torch.int32, device="cuda"
     )
-    args = SimpleNamespace(sparse_runtime_params=SimpleNamespace(aux_kv_cache_pool_ptr=0))
 
     def write_token(self, fused_q, q_pe, latent_cache, metadata, **kwargs):
         rows = kwargs["latent_write_target"].block_offsets[0, :num_requests, 0, 0].long()
@@ -1022,9 +1021,10 @@ def test_shared_layer_prefetch_preserves_history(monkeypatch, dtype, capture, ex
         for backend in backends:
             backend.prepare_sparse_write(metadata)
             backend.mla_rope_generation(None, None, latent, metadata)
-            indices = backend._sparse_offload_arena_indices(
-                metadata.shared_topk_indices, metadata, args
+            prediction = backend._sparse_offload_arena_indices(
+                metadata.shared_topk_indices, metadata
             )
+            indices = prediction.indices
             for buffer, arena in enumerate(arenas[backend.layer_idx]):
                 observed[backend.layer_idx, buffer].copy_(arena[indices.clamp_min(0).long(), :3])
             backend.prefetch_next_sparse_history(metadata)

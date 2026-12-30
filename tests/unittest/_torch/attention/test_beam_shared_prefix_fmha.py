@@ -58,9 +58,11 @@ from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import (
     prefix_request_tables,
 )
 from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs,
     AttentionInputType,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm.functional import PositionEmbeddingType
 
@@ -473,17 +475,11 @@ def test_library_selection_does_not_depend_on_per_step_state():
     change the answer."""
     lib = object.__new__(BeamSharedPrefixFmha)
     lib._context_impl = SimpleNamespace()
-    forward_args = SimpleNamespace(
+    forward_args = AttentionForwardArgs(
         attention_input_type=AttentionInputType.mixed,
         is_fused_qkv=True,
         update_kv_cache=True,
         attention_mask=PredefinedAttentionMask.CAUSAL,
-        attention_mask_data=None,
-        attention_sinks=None,
-        relative_attention_bias=None,
-        out_scale=None,
-        output_sf=None,
-        attention_window_size=None,
     )
     q = torch.zeros(4, 8, dtype=torch.bfloat16)
     manager = _ManagerV2({})
@@ -509,6 +505,34 @@ def test_library_selection_does_not_depend_on_per_step_state():
     mixed.max_seq_len = 64
     assert not lib._is_supported(q, None, None, mixed, forward_args)
     assert lib._is_supported(q, None, None, mixed, forward_args, phase=FmhaPhase.GENERATION)
+    # Runtime sparse predictions decline beam shared-prefix, while inactive prefill-only
+    # SkipSoftmax thresholds leave the generation phase eligible.
+    sparse_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.mixed,
+        is_fused_qkv=True,
+        update_kv_cache=True,
+        attention_mask=PredefinedAttentionMask.CAUSAL,
+        sparse_runtime_params=SparseRuntimeParams(
+            sparse_attn_indices=torch.zeros((4, 1), dtype=torch.int32)
+        ),
+    )
+    assert not lib.is_supported(q, None, None, planned, sparse_args)
+    prefill_only_skip = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.mixed,
+        is_fused_qkv=True,
+        update_kv_cache=True,
+        attention_mask=PredefinedAttentionMask.CAUSAL,
+        sparse_runtime_params=SparseRuntimeParams(threshold_scale_factor_prefill=500.0),
+    )
+    assert lib.is_supported(q, None, None, planned, prefill_only_skip)
+    decode_skip = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.mixed,
+        is_fused_qkv=True,
+        update_kv_cache=True,
+        attention_mask=PredefinedAttentionMask.CAUSAL,
+        sparse_runtime_params=SparseRuntimeParams(threshold_scale_factor_decode=500.0),
+    )
+    assert not lib.is_supported(q, None, None, planned, decode_skip)
 
 
 def test_prefix_request_tables_chunk_skip_empty_groups_and_size_the_last_page():

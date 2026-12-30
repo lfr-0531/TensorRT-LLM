@@ -481,9 +481,17 @@ class PhasedFmha(Fmha):
                     not metadata.is_cross
                     and params.fwd.attention_mask == CustomAttentionMask.CUSTOM
                 ):
+                    orig_mask = params.fwd.attention_mask
+                    orig_mask_data = params.fwd.attention_mask_data
                     params.fwd.attention_mask = PredefinedAttentionMask.CAUSAL
                     params.fwd.attention_mask_data = None
-                self.run_generation(params)
+                    try:
+                        self.run_generation(params)
+                    finally:
+                        params.fwd.attention_mask = orig_mask
+                        params.fwd.attention_mask_data = orig_mask_data
+                else:
+                    self.run_generation(params)
 
     def run_context(self, params: FmhaParams) -> None:
         raise NotImplementedError(f"{type(self).__name__} does not support context attention.")

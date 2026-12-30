@@ -404,6 +404,8 @@ class MsaPrefillFmha(PhasedFmha):
     base class, which refuses it.
     """
 
+    supports_sparse_attn_indices = True
+
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
         from ..sparse.minimax_m3.kernels.msa_utils import is_msa_layer
@@ -425,7 +427,11 @@ class MsaPrefillFmha(PhasedFmha):
         # its one phase and their partition of the phases is total. The
         # phase-less query asks for the whole step, which neither can serve
         # alone: a mixed step belongs to the two together through CombinedFmha.
-        return phase is FmhaPhase.CONTEXT
+        if phase is not FmhaPhase.CONTEXT:
+            return False
+        from ..sparse.minimax_m3.kernels.msa_utils import is_supported_msa_sparse_runtime
+
+        return is_supported_msa_sparse_runtime(self.attn, q, forward_args.sparse_runtime_params)
 
     def run_context(self, params: FmhaParams) -> None:
         from ..sparse.minimax_m3.kernels.msa_utils import write_msa_phase_kv
@@ -442,8 +448,10 @@ class MsaPrefillFmha(PhasedFmha):
         # Sparse layers attend the per-query top-k blocks with the sparse plan;
         # dense layers leave the indices None and attend the full page table
         # with the dense plan.
-        kv_block_indexes = params.fwd.sparse_runtime_params.sparse_attn_indices
-        is_sparse_layer = kv_block_indexes is not None
+        sparse_runtime = params.fwd.sparse_runtime_params
+        sparse_indices = getattr(sparse_runtime, "sparse_attn_indices", None)
+        is_sparse_layer = sparse_indices is not None and sparse_indices.numel() > 0
+        kv_block_indexes = sparse_indices if is_sparse_layer else None
         if is_sparse_layer:
             kv_block_indexes = kv_block_indexes[
                 params.token_offset : params.token_offset + params.num_tokens

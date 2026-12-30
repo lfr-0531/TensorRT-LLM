@@ -55,6 +55,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     KVCacheParams,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._torch.attention.mla import MLA
 from tensorrt_llm._torch.kimi_k3_cache_policy import (
     KIMI_K3_FP8_KV_LAYERS_ENV,
@@ -144,7 +145,7 @@ def test_fp4_mla_request_validation_uses_sparse_runtime_params() -> None:
         forward_args,
     )
 
-    forward_args.sparse_runtime_params.sparse_attn_indices = torch.tensor([0])
+    forward_args.sparse_runtime_params = SparseRuntimeParams(sparse_attn_indices=torch.tensor([0]))
     with pytest.raises(NotImplementedError, match="does not support sparse attention"):
         Fp4MlaFmha._is_supported(
             SimpleNamespace(attn=SimpleNamespace(sparse_params=None)),

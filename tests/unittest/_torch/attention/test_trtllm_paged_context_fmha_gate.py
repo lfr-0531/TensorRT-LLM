@@ -33,6 +33,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionRuntimeFeatures,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import EMPTY_SPARSE_RUNTIME_PARAMS
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings import DataType
@@ -170,7 +171,7 @@ def _make_dispatch_inputs(num_contexts):
         is_cross=False,
     )
     forward_args = SimpleNamespace(
-        sparse_runtime_params=SimpleNamespace(block_sparse_inputs=None),
+        sparse_runtime_params=EMPTY_SPARSE_RUNTIME_PARAMS,
         attention_mask=PredefinedAttentionMask.CAUSAL,
         variable_window_token_starts=None,
         variable_window_token_ends=None,

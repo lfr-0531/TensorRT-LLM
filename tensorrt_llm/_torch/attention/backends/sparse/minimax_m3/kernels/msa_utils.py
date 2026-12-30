@@ -21,6 +21,7 @@ from .paged_cache import write_kv_slots
 # with a clear message rather than a cryptic shape error inside the kernel.
 MSA_REQUIRED_TOPK = 16
 MSA_REQUIRED_HEAD_DIM = 128
+MSA_DEFAULT_BLOCK_SIZE = 128
 
 
 def check_decode_span_shape(kernel: str, total_q: int, batch: int, query_len: int) -> None:
@@ -47,6 +48,42 @@ def is_msa_layer(attn) -> bool:
         and sparse_params.algorithm == "minimax_m3"
         and getattr(sparse_params, "implementation", None) == "msa"
     )
+
+
+def is_supported_msa_sparse_runtime(attn, q: torch.Tensor, sparse_runtime) -> bool:
+    """Validate runtime sparse index layout against the MiniMax-M3 MSA contract."""
+    if not sparse_runtime.has_sparse_attn_indices():
+        return True
+    sparse_params = getattr(attn, "sparse_params", None)
+    expected_block_size = (
+        getattr(sparse_params, "indices_block_size", None)
+        or getattr(sparse_params, "block_size", None)
+        or MSA_DEFAULT_BLOCK_SIZE
+    )
+    if (
+        sparse_runtime.sparse_attn_offsets is not None
+        or sparse_runtime.sparse_attn_kv_lens is not None
+        or sparse_runtime.aux_kv_cache_pool_ptr is not None
+        or sparse_runtime.max_num_ctas_per_seq_kv is not None
+        or sparse_runtime.sparse_attn_indices_block_size not in (0, expected_block_size)
+    ):
+        return False
+    indices = sparse_runtime.sparse_attn_indices
+    if (
+        indices is None
+        or indices.dtype != torch.int32
+        or indices.device != q.device
+        or indices.ndim != 3
+        or indices.shape[0] < q.shape[0]
+    ):
+        return False
+    expected_topk = getattr(sparse_params, "topk", None) or MSA_REQUIRED_TOPK
+    if indices.shape[2] != expected_topk:
+        return False
+    num_kv_heads = getattr(attn, "num_kv_heads", None)
+    if isinstance(num_kv_heads, int) and num_kv_heads > 0 and indices.shape[1] != num_kv_heads:
+        return False
+    return True
 
 
 def _install_msa_cutlass_compatibility() -> None:

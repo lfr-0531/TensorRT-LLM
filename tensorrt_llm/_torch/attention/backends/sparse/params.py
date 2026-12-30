@@ -14,7 +14,9 @@
 # limitations under the License.
 """Shared sparse attention parameter types."""
 
+import math
 import os
+import struct
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Optional, Protocol, runtime_checkable
 
@@ -23,7 +25,7 @@ import torch
 from ..cpp_schema import cpp_field
 
 if TYPE_CHECKING:
-    from ..interface import AttentionForwardArgs
+    from ..interface import AttentionForwardArgs, AttentionMetadata
 
 _INDEXER_MQA_LOGITS_DEFAULT_ELEM_BUDGET = 1 << 31
 _INDEXER_MQA_LOGITS_BYTES_PER_ELEMENT = 4
@@ -104,13 +106,15 @@ class SparseParams:
     def predict_sparse_attn(
         self,
         forward_args: "AttentionForwardArgs",
+        metadata: Optional["AttentionMetadata"] = None,
     ) -> Optional["SparseAttnPrediction"]:
         """Predict parameter-driven sparse attention routing or thresholds.
 
-        Algorithms whose per-call prediction depends only on ``SparseParams``
-        and ``forward_args`` (such as scheduled threshold algorithms) override
-        this method so ``TrtllmAttention.sparse_attn_predict`` handles them
-        without algorithm-specific branches in shared dispatch code.
+        Algorithms whose per-call prediction depends only on ``SparseParams``,
+        ``forward_args``, and batch phase counts in ``metadata`` (such as
+        scheduled threshold algorithms) override this method so
+        ``TrtllmAttention.sparse_attn_predict`` handles them without
+        algorithm-specific branches in shared dispatch code.
         """
         return None
 
@@ -163,6 +167,8 @@ class BlockSparseForwardInputs:
     variable_block_sizes: Optional[torch.Tensor] = None
 
     def __post_init__(self) -> None:
+        if self.q_block_size <= 0 or self.kv_block_size <= 0:
+            raise ValueError("q_block_size and kv_block_size must be positive")
         has_bsr = self.block_indptr is not None
         if has_bsr != (self.block_indices is not None):
             raise ValueError("block_indptr and block_indices must be provided together")
@@ -191,166 +197,23 @@ class BlockSparseForwardInputs:
         """Whether unselected blocks are represented by K/V summaries."""
         return self.k_summary is not None
 
-    @classmethod
-    def from_block_mask(
-        cls,
-        mask: torch.Tensor,
-        *,
-        q_block_size: int,
-        kv_block_size: int,
-        kv_valid_bits: Optional[torch.Tensor] = None,
-        variable_block_sizes: Optional[torch.Tensor] = None,
-    ) -> "BlockSparseForwardInputs":
-        """Build canonical BSR block-sparse routes from a 4D boolean block mask.
 
-        Args:
-            mask: Boolean or integer tensor of shape ``[B, H, Q_blocks, KV_blocks]``
-                where non-zero entries denote attended KV blocks.
-        """
-        if mask.ndim != 4:
-            raise ValueError(f"mask must be 4D [B, H, Q_blocks, KV_blocks], got shape {mask.shape}")
-        mask_bool = mask.to(dtype=torch.bool)
-        if mask_bool.is_cuda and torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "BlockSparseForwardInputs.from_block_mask uses torch.nonzero and cannot run "
-                "during CUDA Graph capture"
-            )
-        batch_size, num_heads, num_q_blocks, num_kv_blocks = map(int, mask_bool.shape)
-        if num_q_blocks == 0:
-            block_indptr = torch.zeros(
-                (batch_size, num_heads, 1), dtype=torch.int32, device=mask_bool.device
-            )
-            block_indices = torch.empty((0,), dtype=torch.int32, device=mask_bool.device)
-        else:
-            counts = mask_bool.sum(dim=-1, dtype=torch.int32)
-            ends = (
-                counts.reshape(-1)
-                .cumsum(0, dtype=torch.int32)
-                .view(batch_size, num_heads, num_q_blocks)
-            )
-            starts = ends - counts
-            block_indptr = torch.cat((starts, ends[..., -1:]), dim=-1).contiguous()
-            block_indices = (
-                torch.nonzero(mask_bool, as_tuple=False)[:, -1].to(dtype=torch.int32).contiguous()
-            )
-        return cls(
-            q_block_size=q_block_size,
-            kv_block_size=kv_block_size,
-            max_blocks_per_row=num_kv_blocks,
-            block_indptr=block_indptr,
-            block_indices=block_indices,
-            kv_valid_bits=kv_valid_bits,
-            variable_block_sizes=variable_block_sizes,
-        )
-
-    def to_dense_table(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(block_table, block_counts)`` for kernels consuming dense block tables.
-
-        The returned ``block_table`` has shape ``[B, H, Q_blocks, max_blocks_per_row]``
-        (int32) and ``block_counts`` has shape ``[B, H, Q_blocks]`` (int32).
-        """
-        if self.block_table is not None:
-            table = self.block_table.to(dtype=torch.int32).contiguous()
-            if self.block_counts is not None:
-                return table, self.block_counts.to(dtype=torch.int32).contiguous()
-            counts = torch.full(
-                table.shape[:3],
-                table.shape[-1],
-                dtype=torch.int32,
-                device=table.device,
-            )
-            return table, counts
-        if self.block_indptr is not None and self.block_indices is not None:
-            assert self.max_blocks_per_row is not None
-            starts = self.block_indptr[..., :-1].to(dtype=torch.int32)
-            ends = self.block_indptr[..., 1:].to(dtype=torch.int32)
-            counts = (ends - starts).to(dtype=torch.int32)
-            width = int(self.max_blocks_per_row)
-            if width == 0 or self.block_indices.numel() == 0:
-                table = torch.zeros((*counts.shape, width), dtype=torch.int32, device=starts.device)
-                return table, counts.contiguous()
-            col = torch.arange(width, device=starts.device, dtype=torch.int32)
-            valid = col < counts.unsqueeze(-1)
-            flat_pos = (starts.unsqueeze(-1) + col).clamp(max=self.block_indices.numel() - 1)
-            gathered = self.block_indices[flat_pos.to(dtype=torch.int64)].to(dtype=torch.int32)
-            table = torch.where(
-                valid, gathered, torch.zeros(1, dtype=torch.int32, device=starts.device)
-            )
-            return table.contiguous(), counts.contiguous()
-        raise NotImplementedError(
-            f"Cannot convert block-sparse format {self.sparse_format!r} to a dense block table"
-        )
-
-    def to_bsr(self, *, sort_indices: bool = True) -> "BlockSparseForwardInputs":
-        """Return canonical BSR ``BlockSparseForwardInputs``."""
-        if self.sparse_format == "bsr":
-            return self
-        if self.block_table is not None:
-            table = self.block_table.to(dtype=torch.int32)
-            if table.ndim != 4:
-                raise ValueError(
-                    f"block_table must be 4D [B, H, Q_blocks, K], got shape {table.shape}"
-                )
-            batch_size, num_heads, num_q_blocks, width = map(int, table.shape)
-            max_blocks = self.max_blocks_per_row if self.max_blocks_per_row is not None else width
-            device = table.device
-            if num_q_blocks == 0:
-                block_indptr = torch.zeros(
-                    (batch_size, num_heads, 1), dtype=torch.int32, device=device
-                )
-                block_indices = torch.empty((0,), dtype=torch.int32, device=device)
-            elif self.block_counts is None:
-                if batch_size * num_heads * num_q_blocks * width > torch.iinfo(torch.int32).max:
-                    raise OverflowError("BSR route offsets must fit in signed int32")
-                row_offsets = torch.arange(num_q_blocks + 1, dtype=torch.int32, device=device)
-                head_offsets = torch.arange(
-                    batch_size * num_heads, dtype=torch.int32, device=device
-                )
-                block_indptr = (
-                    head_offsets.reshape(batch_size, num_heads, 1) * (num_q_blocks * width)
-                    + row_offsets.reshape(1, 1, -1) * width
-                ).contiguous()
-                ordered = table.sort(dim=-1).values if sort_indices else table
-                block_indices = ordered.reshape(-1).contiguous()
-            else:
-                if table.is_cuda and torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError(
-                        "BlockSparseForwardInputs.to_bsr with per-row block_counts uses "
-                        "data-dependent indexing and cannot run during CUDA Graph capture"
-                    )
-                counts = self.block_counts.to(dtype=torch.int32).clamp(min=0, max=width)
-                col = torch.arange(width, dtype=torch.int32, device=device)
-                valid = col < counts.unsqueeze(-1)
-                if sort_indices:
-                    sentinel = torch.iinfo(torch.int32).max
-                    padded = torch.where(
-                        valid, table, torch.full((1,), sentinel, dtype=torch.int32, device=device)
-                    )
-                    ordered = padded.sort(dim=-1).values
-                else:
-                    ordered = table
-                ends = (
-                    counts.reshape(-1)
-                    .cumsum(0, dtype=torch.int32)
-                    .view(batch_size, num_heads, num_q_blocks)
-                )
-                starts = ends - counts
-                block_indptr = torch.cat((starts, ends[..., -1:]), dim=-1).contiguous()
-                block_indices = ordered[valid].contiguous()
-            return BlockSparseForwardInputs(
-                q_block_size=self.q_block_size,
-                kv_block_size=self.kv_block_size,
-                max_blocks_per_row=max_blocks,
-                block_indptr=block_indptr,
-                block_indices=block_indices,
-                k_summary=self.k_summary,
-                v_summary=self.v_summary,
-                kv_valid_bits=self.kv_valid_bits,
-                variable_block_sizes=self.variable_block_sizes,
-            )
-        raise NotImplementedError(
-            f"Cannot convert block-sparse format {self.sparse_format!r} to BSR"
-        )
+def validate_nonnegative_finite_threshold(value: float, name: str) -> float:
+    """Validate and normalize a skip-softmax threshold scale factor to finite nonnegative float32."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite nonnegative float, got {value!r}")
+    resolved = float(value)
+    if not math.isfinite(resolved) or resolved < 0.0:
+        raise ValueError(f"{name} must be a finite nonnegative float, got {value!r}")
+    try:
+        fp32_value = struct.unpack("<f", struct.pack("<f", resolved))[0]
+    except OverflowError as exc:
+        raise ValueError(f"{name} exceeds finite float32 range, got {value!r}") from exc
+    if not math.isfinite(fp32_value):
+        raise ValueError(f"{name} exceeds finite float32 range, got {value!r}")
+    if resolved > 0.0 and fp32_value == 0.0:
+        raise ValueError(f"{name} underflows to float32 zero, got {value!r}")
+    return fp32_value
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,23 +229,26 @@ class SparseAttnPrediction:
     """Output of ``sparse_attn_predict`` for one attention call.
 
     Carries whichever sparse attention representation the algorithm produced:
-    token/page indices, block-sparse routes, or kernel-internal dynamic
-    thresholds (e.g. SkipSoftmax). Returning ``None`` from
-    ``sparse_attn_predict`` indicates a dense call.
+    token/page indices (``indices`` with optional page-boundary ``offsets`` or
+    backend-specific ``secondary_indices``), block-sparse routes, or
+    kernel-internal dynamic thresholds (e.g. SkipSoftmax). Returning ``None``
+    from ``sparse_attn_predict`` indicates dense attention compute for this
+    hook (independent of ``sparse_kv_predict``, which may still evict KV).
     """
 
     indices: Optional[torch.Tensor] = None
     offsets: Optional[torch.Tensor] = None
+    secondary_indices: Optional[torch.Tensor] = None
     indices_block_size: Optional[int] = None
     kv_lens: Optional[torch.Tensor] = None
     aux_kv_cache_pool_ptr: Optional[int] = None
     max_num_ctas_per_seq_kv: Optional[int] = None
     block_sparse_inputs: Optional[BlockSparseForwardInputs] = None
-    threshold_scale_factor_prefill: Optional[float] = None
-    threshold_scale_factor_decode: Optional[float] = None
+    threshold_scale_factor_prefill: float = 0.0
+    threshold_scale_factor_decode: float = 0.0
 
 
-@dataclass(kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True)
 class SparseRuntimeParams:
     """Complete per-attention sparse runtime state consumed by FMHA/``AttentionOp``."""
 
@@ -421,17 +287,29 @@ class SparseRuntimeParams:
         """Whether block-sparse attention routes are active."""
         return self.block_sparse_inputs is not None
 
-    def has_skip_softmax(self) -> bool:
-        """Whether a positive skip-softmax threshold is active."""
-        return self.threshold_scale_factor_prefill > 0.0 or self.threshold_scale_factor_decode > 0.0
+    def has_skip_softmax(
+        self,
+        *,
+        has_context: bool = True,
+        has_generation: bool = True,
+    ) -> bool:
+        """Whether a positive skip-softmax threshold is active for the queried phases."""
+        return (has_context and self.threshold_scale_factor_prefill > 0.0) or (
+            has_generation and self.threshold_scale_factor_decode > 0.0
+        )
 
-    def is_sparse(self) -> bool:
-        """Whether any sparse attention mode is active for this forward call."""
+    def is_sparse(
+        self,
+        *,
+        has_context: bool = True,
+        has_generation: bool = True,
+    ) -> bool:
+        """Whether any sparse attention mode is active for the queried phases."""
         return (
             self.has_sparse_kv()
             or self.has_sparse_attn_indices()
             or self.has_block_sparse_inputs()
-            or self.has_skip_softmax()
+            or self.has_skip_softmax(has_context=has_context, has_generation=has_generation)
         )
 
 
@@ -447,4 +325,5 @@ __all__ = [
     "SparseMetadataParams",
     "SparseParams",
     "SparseRuntimeParams",
+    "validate_nonnegative_finite_threshold",
 ]

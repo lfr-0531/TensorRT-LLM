@@ -199,29 +199,37 @@ inputs from the module to the backend, while
 from the backend through FMHA dispatch to the selected FMHA library or
 `AttentionOp`.
 
-`SparseRuntimeParams` exposes runtime route predicates (`has_sparse_kv()`,
-`has_sparse_attn_indices()`, `has_block_sparse_inputs()`, `has_skip_softmax()`,
-`is_sparse()`). FMHA eligibility checks and cache keys consult this per-call
-runtime state rather than static `attn.sparse_params`, so any backend whose
-`sparse_attn_predict` returns `None` (dense layers, dense denoising timesteps,
-or short sequences) automatically executes on dense FMHA.
+`SparseRuntimeParams` is a frozen dataclass that exposes runtime route
+predicates (`has_sparse_kv()`, `has_sparse_attn_indices()`,
+`has_block_sparse_inputs()`, `has_skip_softmax()`, `is_sparse()`).
+`Fmha.is_supported()` centrally gates every FMHA library against declared
+sparse capability flags (`supports_block_sparse_inputs`, `supports_sparse_kv`,
+`supports_sparse_attn_indices`, `supports_skip_softmax`,
+`supports_spcompress`) and checks `SparseRuntimeParams` plus
+`metadata.num_sparse_topk` per call rather than static `attn.sparse_params`.
+When both prediction hooks return `None` and `metadata.num_sparse_topk` is
+zero, eligible dense FMHA libraries handle the call automatically (dense
+layers, dense denoising timesteps, or short sequences), and SkipSoftmax
+thresholds are scoped to active context/generation phases.
 
 `SparseRuntimeParams.block_sparse_inputs` is the nested carrier for optional,
-algorithm-neutral `BlockSparseForwardInputs` supporting canonical BSR, packed
-exact bitmask (with optional proxy summaries), and dense block-table routes
-with shared `from_block_mask()`, `to_bsr()`, and `to_dense_table()` helpers.
-`Fmha.is_supported()` rejects a request that carries routes for every library
-that does not declare `supports_block_sparse_inputs`, so a dense kernel never
-silently ignores them; the selected block-sparse FMHA then validates and
-consumes the field. `AttentionForwardArgs` defaults the field to an empty
-`SparseRuntimeParams()`; the core forward always overwrites it with the carrier
-prepared for the current call.
+algorithm-neutral `BlockSparseForwardInputs`, which holds canonical BSR
+(`block_indptr`/`block_indices`), a packed exact bitmask (`exact_block_bits`
+with optional proxy summaries), or a dense block table (`block_table` plus
+optional `block_counts`). Producers emit the route format native to their
+target executor directly — `PrimsTSBlockSparseFmha` consumes BSR or packed
+bitmask routes (using `kv_valid_bits` for partial-block masking), while
+VisualGen's `execute_cute_block_sparse_attention` consumes dense block-table
+routes (using `variable_block_sizes`) — without runtime format conversions.
+`AttentionForwardArgs.sparse_runtime_params` defaults to the frozen
+`EMPTY_SPARSE_RUNTIME_PARAMS` singleton; the core forward replaces it with the
+carrier prepared for the current call without mutating any previous instance.
 
 The default `sparse_attn_predict` runs even when the backend has no
 `SparseParams`. It hands through `SparseBackendForwardArgs.block_sparse_inputs`
 and `topk_indices`, and delegates threshold scheduling (such as SkipSoftmax) to
-`SparseParams.predict_sparse_attn(forward_args)`. Modules that predict routes
-before the core forward only need to place their payload in
+`SparseParams.predict_sparse_attn(forward_args, metadata)`. Modules that
+predict routes before the core forward only need to place their payload in
 `sparse_backend_args`. Algorithms that predict inside the backend override
 `sparse_attn_predict`, read `q`, `k`, `v`, `metadata`, and `forward_args`, and
 return `None` for dense phases.

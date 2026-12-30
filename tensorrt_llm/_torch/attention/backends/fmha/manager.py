@@ -127,26 +127,41 @@ _FMHA_CACHE_SANITY_CHECK_ENV = "TRTLLM_FMHA_CACHE_SANITY_CHECK"
 class _FmhaCacheKey(NamedTuple):
     """Inputs that may vary between requests and change FMHA selection.
 
-    Values invariant for a model or layer within one LLM instance must be excluded.
+    Values invariant for a model or layer within one LLM instance (such as
+    ``tokens_per_block``, ``beam_width``, ``is_cross``, ``use_paged_context_fmha``,
+    and KV-cache dtype) are excluded; callers that change those properties must
+    construct a fresh ``FmhaManager`` (e.g. via ``update_quant_config()``).
     """
 
     context_batch_size: int
     generation_batch_size: int
     generation_seq_len_q: int
+    attention_input_type: AttentionInputType
     attention_mask_type: AttentionMaskType
+    has_attention_mask_data: bool
+    has_kv_cache: bool
+    kv_layout: str | None
     has_variable_window: bool
+    sliding_window_mode: str
     use_spec_decoding: bool
-    has_sparse_kv: bool
-    has_sparse_attn_indices: bool
-    block_sparse_format: str | None
-    block_sparse_use_proxy: bool
-    has_skip_softmax: bool
-    # LoRA can change the effective output from packed NVFP4 to unpacked BF16
+    is_spec_dec_tree: bool
+    num_sparse_topk: int
+    # LoRA or mixed-precision callers can change query or output dtypes
     # without changing the request shape. Keep those selection regimes apart.
+    q_dtype: torch.dtype | None
     output_dtype: torch.dtype | None
     output_sf_dtype: torch.dtype | None
     # The query is the raw projection of a deferred prologue (Fmha.supports_deferred_prologue).
     deferred_prologue: bool
+    # Per-tensor FP8 Q/K and V flags gate libraries via supports_per_tensor_fp8.
+    qk_fp8_per_tensor: bool
+    v_fp8_per_tensor: bool
+    # Dense custom-mask and fallback eligibility flags that vary per call.
+    has_attention_sinks: bool
+    has_relative_attention_bias: bool
+    is_fused_qkv: bool
+    update_kv_cache: bool
+    vc_attention: bool
 
 
 _FmhaCacheInputs = dict[str, str]
@@ -181,6 +196,30 @@ def _is_fmha_cache_enabled() -> bool:
 
 def _is_fmha_cache_sanity_check_enabled() -> bool:
     return os.environ.get(_FMHA_CACHE_SANITY_CHECK_ENV, "0") == "1"
+
+
+def _should_bypass_selection_cache(
+    forward_args: AttentionForwardArgs,
+) -> bool:
+    """Bypass FMHA selection caching for sparse or Sage-quantized calls.
+
+    Individual FMHA libraries keep their own execution-plan caches; bypassing
+    only selection caching ensures dynamic sparse routes and SageAttention
+    recipes always re-run exact provider ``is_supported`` checks.
+    """
+    sparse_runtime = forward_args.sparse_runtime_params
+    if sparse_runtime is not EMPTY_SPARSE_RUNTIME_PARAMS and sparse_runtime.is_sparse():
+        return True
+    if (
+        forward_args.sage_quantized is not None
+        or forward_args.sage_attn_qk_dtype is not None
+        or forward_args.sage_attn_smooth_v
+        or forward_args.sage_attn_num_elts_per_blk_q > 0
+        or forward_args.sage_attn_num_elts_per_blk_k > 0
+        or forward_args.sage_attn_num_elts_per_blk_v > 0
+    ):
+        return True
+    return False
 
 
 def _snapshot_fmha_cache_value(
@@ -412,17 +451,18 @@ class FmhaManager:
         subcall from a generation-active subcall.
         """
         attention_input_type = forward_args.attention_input_type
+        q_dtype = q.dtype if q is not None else None
         output_dtype = forward_args.output.dtype if forward_args.output is not None else None
         output_sf_dtype = (
             forward_args.output_sf.dtype if forward_args.output_sf is not None else None
         )
+        has_attention_mask_data = forward_args.attention_mask_data is not None
         # Explicit mask data has the same FMHA support constraints as a
         # custom mask enum, even when the accompanying enum remains causal.
         attention_mask_type = (
             AttentionMaskType.custom_mask
             if (
-                forward_args.attention_mask == CustomAttentionMask.CUSTOM
-                or forward_args.attention_mask_data is not None
+                forward_args.attention_mask == CustomAttentionMask.CUSTOM or has_attention_mask_data
             )
             else AttentionMaskType(forward_args.mask_type)
         )
@@ -443,41 +483,54 @@ class FmhaManager:
                 generation_seq_len_q, _FMHA_CACHE_SEQ_LEN_Q_GRID
             )
 
-        sparse_runtime = forward_args.sparse_runtime_params
-        if sparse_runtime is EMPTY_SPARSE_RUNTIME_PARAMS:
-            has_sparse_kv = False
-            has_sparse_attn_indices = False
-            block_sparse_format = None
-            block_sparse_use_proxy = False
-            has_skip_softmax = False
+        kv_cache_manager = getattr(metadata, "kv_cache_manager", None)
+        has_kv_cache = kv_cache_manager is not None or (
+            getattr(metadata, "kv_cache_block_offsets", None) is not None
+            and getattr(metadata, "host_kv_cache_pool_pointers", None) is not None
+            and getattr(metadata, "host_kv_cache_pool_mapping", None) is not None
+        )
+        kv_layout = (
+            getattr(kv_cache_manager, "kv_layout", None) if kv_cache_manager is not None else None
+        )
+        attention_window_size = forward_args.attention_window_size
+        max_seq_len = getattr(metadata, "max_seq_len", None)
+        if attention_window_size is None:
+            sliding_window_mode = "none"
+        elif max_seq_len is not None and attention_window_size < max_seq_len:
+            sliding_window_mode = "windowed"
         else:
-            block_sparse_inputs = sparse_runtime.block_sparse_inputs
-            has_sparse_kv = sparse_runtime.has_sparse_kv()
-            has_sparse_attn_indices = sparse_runtime.has_sparse_attn_indices()
-            block_sparse_format = (
-                block_sparse_inputs.sparse_format if block_sparse_inputs is not None else None
-            )
-            block_sparse_use_proxy = (
-                block_sparse_inputs.use_proxy_routes if block_sparse_inputs is not None else False
-            )
-            has_skip_softmax = sparse_runtime.has_skip_softmax()
+            sliding_window_mode = "full"
+
         return _FmhaCacheKey(
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
             generation_seq_len_q=generation_seq_len_q,
+            attention_input_type=attention_input_type,
             attention_mask_type=attention_mask_type,
-            has_variable_window=forward_args.variable_window_token_starts is not None,
+            has_attention_mask_data=has_attention_mask_data,
+            has_kv_cache=has_kv_cache,
+            kv_layout=kv_layout,
+            has_variable_window=(
+                forward_args.variable_window_token_starts is not None
+                or forward_args.variable_window_token_ends is not None
+            ),
+            sliding_window_mode=sliding_window_mode,
             use_spec_decoding=metadata.use_spec_decoding,
-            has_sparse_kv=has_sparse_kv,
-            has_sparse_attn_indices=has_sparse_attn_indices,
-            block_sparse_format=block_sparse_format,
-            block_sparse_use_proxy=block_sparse_use_proxy,
-            has_skip_softmax=has_skip_softmax,
+            is_spec_dec_tree=bool(getattr(metadata, "is_spec_dec_tree", False)),
+            num_sparse_topk=int(getattr(metadata, "num_sparse_topk", 0) or 0),
+            q_dtype=q_dtype,
             output_dtype=output_dtype,
             output_sf_dtype=output_sf_dtype,
             deferred_prologue=(
                 forward_args.kv_append is not None and forward_args.kv_append.fold is not None
             ),
+            qk_fp8_per_tensor=bool(forward_args.qk_fp8_per_tensor),
+            v_fp8_per_tensor=bool(forward_args.v_fp8_per_tensor),
+            has_attention_sinks=forward_args.attention_sinks is not None,
+            has_relative_attention_bias=forward_args.relative_attention_bias is not None,
+            is_fused_qkv=bool(forward_args.is_fused_qkv),
+            update_kv_cache=bool(forward_args.update_kv_cache),
+            vc_attention=bool(forward_args.vc_attention),
         )
 
     def select(
@@ -490,7 +543,7 @@ class FmhaManager:
         forward_args: AttentionForwardArgs,
     ) -> Fmha | None:
         """Select an FMHA library for one forward request."""
-        if not _is_fmha_cache_enabled():
+        if not _is_fmha_cache_enabled() or _should_bypass_selection_cache(forward_args):
             return self._select_uncached(attn, q, k, v, metadata, forward_args)
 
         cache_key = self._make_cache_key(q, metadata, forward_args)
@@ -560,11 +613,17 @@ class FmhaManager:
         context_fmha = None
         generation_fmha = None
         for fmha in self.fmha_libs:
-            if fmha.is_supported(q, k, v, metadata, forward_args):
-                return fmha
-
-            if not isinstance(fmha, PhasedFmha):
-                continue
+            # Once a phased provider already covers one phase, skip whole-request
+            # probing on later PhasedFmha providers so a context-only refusal
+            # (e.g. FallbackFmha's 128-token paged-prefill guard) cannot block
+            # probing the remaining generation phase.
+            if (context_fmha is None and generation_fmha is None) or not isinstance(
+                fmha, PhasedFmha
+            ):
+                if fmha.is_supported(q, k, v, metadata, forward_args):
+                    return fmha
+                if not isinstance(fmha, PhasedFmha):
+                    continue
 
             if has_context and context_fmha is None:
                 if fmha.is_supported(
@@ -596,6 +655,8 @@ class FmhaManager:
             if generation_fmha is None:
                 return context_fmha
             if context_fmha is generation_fmha:
+                context_fmha = None
+                generation_fmha = None
                 continue
 
             combined_fmha = CombinedFmha(attn)

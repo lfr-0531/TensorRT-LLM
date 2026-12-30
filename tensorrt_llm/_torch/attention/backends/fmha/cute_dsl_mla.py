@@ -469,7 +469,10 @@ class CuteDslMlaFmha(PhasedFmha):
     ) -> tuple[bool, str]:
         if fwd.attention_input_type != AttentionInputType.generation_only:
             return False, "CuTe DSL MLA FMHA only supports generation-only attention."
-        if fwd.sparse_runtime_params.is_sparse() or meta.num_sparse_topk > 0:
+        if (
+            fwd.sparse_runtime_params.is_sparse(has_context=False, has_generation=True)
+            or getattr(meta, "num_sparse_topk", 0) > 0
+        ):
             return False, "CuTe DSL MLA FMHA does not support sparse attention."
         if meta.num_generations <= 0:
             return False, "CuTe DSL MLA FMHA only supports decode-only batches."

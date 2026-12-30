@@ -16,7 +16,7 @@
 """TRT-LLM FMHA adapter for the vendored PrimTS block-sparse kernels."""
 
 import math
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, cast
 
 import torch
@@ -170,13 +170,7 @@ def _get_block_sparse_inputs(
 def _has_other_sparse_runtime(forward_args: AttentionForwardArgs) -> bool:
     """Whether the runtime carrier holds any sparse state besides block-sparse routes."""
     params = forward_args.sparse_runtime_params
-    for field in fields(params):
-        if field.name == "block_sparse_inputs":
-            continue
-        value = getattr(params, field.name)
-        if isinstance(value, torch.Tensor) or (value is not None and value != 0):
-            return True
-    return False
+    return params.has_sparse_kv() or params.has_sparse_attn_indices() or params.has_skip_softmax()
 
 
 def _contiguous_batch_size(
@@ -185,12 +179,7 @@ def _contiguous_batch_size(
     """Return the route batch of block-sparse inputs, or the context batch of a dense call."""
     if inputs is None:
         return int(metadata.num_contexts)
-    if inputs.sparse_format == "bsr":
-        routes = inputs.block_indptr
-    elif inputs.sparse_format == "table":
-        routes = inputs.block_table
-    else:
-        routes = inputs.exact_block_bits
+    routes = inputs.block_indptr if inputs.sparse_format == "bsr" else inputs.exact_block_bits
     assert routes is not None
     return int(routes.shape[0])
 
@@ -239,6 +228,8 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
     PLAN_CACHE_KEY = "prims_ts_block_sparse"
 
     supports_block_sparse_inputs = True
+    # Block-sparse PrimTS does not implement the per-tensor FP8 dense recipe.
+    supports_per_tensor_fp8 = False
     # VC-Attention is a dense recipe. The block-sparse library must not claim it, or the
     # VisualGen layer would accept the recipe without the dense PrimTS library enabled.
     supports_vc_attention = False
@@ -345,10 +336,7 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
             q_block_size, kv_block_size = inputs.q_block_size, inputs.kv_block_size
             max_blocks_per_row = inputs.max_blocks_per_row
             if max_blocks_per_row is None:
-                if inputs.block_table is not None:
-                    max_blocks_per_row = int(inputs.block_table.shape[-1])
-                else:
-                    max_blocks_per_row = math.ceil(kv_capacity / kv_block_size)
+                max_blocks_per_row = math.ceil(kv_capacity / kv_block_size)
             plan_format = "bitmask" if inputs.sparse_format == "bitmask" else "bsr"
         sage_config, qk_dtype, v_dtype = None, q.dtype, q.dtype
         if sage is not None:
@@ -412,15 +400,13 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
         if forward_args.cu_q_seqlens is not None or forward_args.cu_kv_seqlens is not None:
             return "packed variable-length Q/KV inputs are not supported"
         inputs = _get_block_sparse_inputs(forward_args)
-        if (
-            inputs is not None
-            and inputs.sparse_format == "table"
-            and inputs.block_counts is not None
-        ):
-            return (
-                "PrimTS block-sparse requires BSR routes or fixed-width block tables "
-                "without per-row block_counts"
-            )
+        if inputs is not None:
+            if inputs.sparse_format not in ("bsr", "bitmask"):
+                return "PrimTS block-sparse only supports BSR and packed bitmask routes"
+            if inputs.variable_block_sizes is not None and inputs.kv_valid_bits is None:
+                return "PrimTS block-sparse requires kv_valid_bits when variable_block_sizes is set"
+            if inputs.use_proxy_routes and inputs.kv_valid_bits is not None:
+                return "PrimTS block-sparse proxy summaries cannot be combined with kv_valid_bits"
         mask_type = self._get_prims_mask_type(forward_args)
         if inputs is not None and inputs.use_proxy_routes and mask_type != "dense":
             return "block-sparse proxy routes require mask_type='dense'"
@@ -448,13 +434,10 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
     ) -> str | None:
         inputs = _get_block_sparse_inputs(forward_args)
         assert inputs is not None
-        if inputs.sparse_format not in ("bsr", "table") or inputs.use_proxy_routes:
-            return "paged block-sparse attention only supports BSR or table exact routes"
-        if inputs.sparse_format == "table" and inputs.block_counts is not None:
-            return (
-                "PrimTS block-sparse requires BSR routes or fixed-width block tables "
-                "without per-row block_counts"
-            )
+        if inputs.sparse_format != "bsr" or inputs.use_proxy_routes:
+            return "paged block-sparse attention only supports BSR exact routes"
+        if inputs.variable_block_sizes is not None and inputs.kv_valid_bits is None:
+            return "PrimTS block-sparse requires kv_valid_bits when variable_block_sizes is set"
         if forward_args.sage_attn_qk_dtype is not None:
             return "paged block-sparse attention does not support SageAttention"
         if not forward_args.is_fused_qkv:
@@ -554,8 +537,6 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
         forward_args = params.fwd
         inputs = _get_block_sparse_inputs(forward_args)
         assert inputs is not None
-        if inputs.sparse_format == "table":
-            inputs = inputs.to_bsr()
         batch_size = params.num_requests
         seq_len_q = params.input_seq_length
         page_size = params.tokens_per_block
@@ -614,8 +595,6 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
         forward_args: AttentionForwardArgs,
     ) -> None:
         inputs = _get_block_sparse_inputs(forward_args)
-        if inputs is not None and inputs.sparse_format == "table":
-            inputs = inputs.to_bsr()
         assert forward_args.output is not None
         batch_size = _contiguous_batch_size(inputs, metadata)
         query = q.view(batch_size, -1, self.attn.num_heads, self.attn.head_dim)

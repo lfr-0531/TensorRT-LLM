@@ -148,6 +148,7 @@ def _support_result(
     has_relative_attention_bias: bool = False,
     has_sparse_attention: bool = False,
     has_sparse_runtime_metadata: bool = False,
+    sparse_runtime_params: SparseRuntimeParams | None = None,
     position_embedding_type: int = 0,
     kv_lora_rank: int | None = None,
     qk_rope_head_dim: int | None = None,
@@ -209,7 +210,9 @@ def _support_result(
         forward_args.mla_bmm2_scale = _TensorSpec((1,), torch.float32)
     if mla_fp8_inputs is not None:
         forward_args = replace(forward_args, **mla_fp8_inputs)
-    if has_sparse_attention:
+    if sparse_runtime_params is not None:
+        forward_args.sparse_runtime_params = sparse_runtime_params
+    elif has_sparse_attention:
         forward_args.sparse_runtime_params = SparseRuntimeParams(sparse_attn_indices=torch.empty(1))
     if attention_input_type == AttentionInputType.context_only:
         num_contexts, num_generations, num_ctx_tokens = 1, 0, 4
@@ -268,7 +271,14 @@ def _support_result(
     fmha = PrimsTSFmha(attn)
     k = _TensorSpec((4, attn.num_kv_heads * head_dim), dtype) if has_separate_kv else None
     v = _TensorSpec((4, attn.num_kv_heads * head_dim), dtype) if has_separate_kv else None
-    return fmha._is_supported_with_reason(
+    return fmha.is_supported(
+        q,
+        k,
+        v,
+        metadata,
+        forward_args,
+        phase=phase,
+    ), fmha._is_supported_with_reason(
         q,
         k,
         v,
@@ -276,7 +286,7 @@ def _support_result(
         metadata,
         forward_args,
         phase=phase,
-    )
+    )[1]
 
 
 @pytest.mark.parametrize(
@@ -326,6 +336,60 @@ def test_supported_matrix(case: dict) -> None:
     supported, reason = _support_result(**case)
 
     assert supported, reason
+
+
+@pytest.mark.parametrize(
+    "has_sparse_params,has_sparse_runtime,num_sparse_topk,expected",
+    [
+        (False, False, 0, True),
+        (True, False, 0, True),
+        (False, True, 0, False),
+        (True, True, 0, False),
+        (False, False, 64, False),
+        (True, False, 64, False),
+    ],
+    ids=[
+        "dense-static-dense-runtime",
+        "sparse-static-dense-fallback",
+        "dense-static-sparse-runtime",
+        "sparse-static-sparse-runtime",
+        "dense-static-sparse-topk-metadata",
+        "sparse-static-sparse-topk-metadata",
+    ],
+)
+def test_prims_ts_sparse_eligibility_matrix(
+    has_sparse_params: bool,
+    has_sparse_runtime: bool,
+    num_sparse_topk: int,
+    expected: bool,
+) -> None:
+    runtime = (
+        SparseRuntimeParams(sparse_attn_indices=torch.zeros((4, 1), dtype=torch.int32))
+        if has_sparse_runtime
+        else SparseRuntimeParams()
+    )
+    supported, _reason = _support_result(
+        attention_input_type=AttentionInputType.generation_only,
+        has_sparse_attention=has_sparse_params,
+        has_sparse_runtime_metadata=num_sparse_topk > 0,
+        sparse_runtime_params=runtime,
+    )
+    assert supported is expected
+
+    # Phase-inactive SkipSoftmax thresholds do not disqualify dense PrimTS FMHA.
+    prefill_only_skip = SparseRuntimeParams(threshold_scale_factor_prefill=500.0)
+    gen_supported, gen_reason = _support_result(
+        attention_input_type=AttentionInputType.generation_only,
+        has_sparse_attention=True,
+        sparse_runtime_params=prefill_only_skip,
+    )
+    assert gen_supported, gen_reason
+    ctx_supported, _ = _support_result(
+        attention_input_type=AttentionInputType.context_only,
+        has_sparse_attention=True,
+        sparse_runtime_params=prefill_only_skip,
+    )
+    assert not ctx_supported
 
 
 @pytest.mark.parametrize("phase", list(AttentionInputType))
