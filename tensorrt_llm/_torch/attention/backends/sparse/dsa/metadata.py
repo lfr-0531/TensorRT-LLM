@@ -31,7 +31,7 @@ from ..offload import (
     validate_sparse_offload_batch,
 )
 from ..params import use_self_sampling_gvr
-from .cache_manager import is_dsa_cache_manager
+from .cache_manager import DSACacheManager, DSACacheManagerV2, is_dsa_cache_manager
 from .indexer import (
     _DG_SCHEDULE_BLOCK_KV,
     DSACopySite,
@@ -127,7 +127,6 @@ if TYPE_CHECKING:
 
     from ..offload import SparseOffloadCacheMixin
     from .backend import _PageIndexProvider
-    from .cache_manager import DSACacheManagerV2
 
     class _IndexerFormat(Protocol):
         index_head_dim: int
@@ -143,6 +142,7 @@ if TYPE_CHECKING:
             request_ids: Optional[List[int]],
             num_contexts: int,
             beam_width: int,
+            max_blocks: Optional[int] = None,
         ) -> torch.Tensor: ...
 
 
@@ -336,6 +336,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._cached_block_table_gen = None
         self._cached_req_idx_ctx = None
         self._cached_req_idx_gen = None
+        self._floodgate_step = None
+        self._floodgate_scalars = None
         # Cross-layer fan-out of the DSA index remap (TRTLLM_DISABLE_DSA_GROUP_REMAP).
         # `_group_remap_struct` is the (static) full+shared indexer
         # group layout; `_group_remap_batched` holds the current forward's
@@ -1539,6 +1541,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # Create expanded buffers for MTP support
         self.create_expanded_buffers(capture_graph=capture_graph)
 
+    def _generation_block_offsets_need_capacity(self) -> bool:
+        # A shorter verification tier can accept tokens from the previous, wider tier.
+        return (
+            type(self) is DSAtrtllmAttentionMetadata and self._draft_alloc_cap > 0
+        ) or super()._generation_block_offsets_need_capacity()
+
     @property
     def _draft_sizing_cap(self) -> int:
         """Process-wide draft ceiling used only for persistent buffer sizing."""
@@ -1680,7 +1688,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         if resize_radix_workspace:
             self._create_radix_aux_buffers(capture_graph)
 
-    def _update_indexer_k_cache_block_offsets(self) -> torch.Tensor:
+    def _update_indexer_k_cache_block_offsets(self, max_blocks: int | None = None) -> torch.Tensor:
         """Refresh INDEX_KEY offsets and return their physical pool slots."""
         cache_manager: "_IndexerPages" = self.kv_cache_manager
         # Raw block IDs can exceed the primary pool after host-cache offload;
@@ -1690,8 +1698,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             request_ids=self.request_ids,
             num_contexts=self.num_contexts,
             beam_width=self.beam_width,
+            **({"max_blocks": max_blocks} if max_blocks is not None else {}),
         )
         num_blocks = pool_indices.shape[1]
+        if max_blocks is not None:
+            self.host_indexer_k_cache_block_offsets[: self.num_seqs, num_blocks:].zero_()
         torch.mul(
             pool_indices,
             cache_manager.indexer_k_cache_page_scale,
@@ -1747,6 +1758,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._group_remap_batched.clear()
         self._skipped_topk_groups = {}
         self.nvfp4_mla_context_fp8_scratch = None
+        self._floodgate_step = None
 
     def _ensure_pool_view_cached(self, local_layer_idx: int | None = None):
         """Compute and cache values used by
@@ -2207,9 +2219,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     def prepare_for_indexer_k_cache(self):
         if self.kv_cache_manager is None:
             return
-        # Keep physical slots for the primary-pool TopK conversion below.
-        pool_indices = self._update_indexer_k_cache_block_offsets()
-
         # Build block_table for topk_indices conversion (actual block allocation)
         cached_token_lens = torch.tensor(
             self.kv_cache_params.num_cached_tokens_per_seq,
@@ -2223,8 +2232,34 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         else:
             kv_lens = cached_token_lens + self.seq_lens_kv
         tokens_per_block = self.kv_cache_manager.tokens_per_block
+        if self._draft_alloc_cap and self.num_seqs and not self.enable_helix:
+            # Ordinary MTP keeps the allocation stride even when the packed target shrinks.
+            # Draft passes can also extend a newly admitted context before the next upload.
+            cap = self._draft_alloc_cap
+            if self.num_contexts:
+                kv_lens[: self.num_contexts] += cap
+            if self.num_generations:
+                gen = slice(self.num_contexts, self.num_seqs)
+                extra = self.kv_cache_params.num_extra_kv_tokens or 0
+                if self.is_ragged_verify or self.max_gen_seq_len < 1 + cap:
+                    kv_lens[gen] = cached_token_lens[gen] + 1 + cap
+                if extra > 0:
+                    kv_lens[gen] += extra
         num_blocks_per_seq = (kv_lens[: self.num_seqs] + tokens_per_block - 1) // tokens_per_block
-        max_blocks_used = num_blocks_per_seq.max().item() if self.num_seqs > 0 else 1
+        max_blocks_used = (
+            min(num_blocks_per_seq.max().item(), self.block_table.shape[1]) if self.num_seqs else 1
+        )
+        # Preserve the full indexer mapping for non-speculative and specialized backends.
+        if (
+            self._draft_alloc_cap
+            and not self.enable_helix
+            and type(self) is DSAtrtllmAttentionMetadata
+            and type(self.kv_cache_manager) in (DSACacheManager, DSACacheManagerV2)
+        ):
+            pool_indices = self._update_indexer_k_cache_block_offsets(max_blocks_used)
+        else:
+            pool_indices = self._update_indexer_k_cache_block_offsets()
+        max_blocks_used = min(max_blocks_used, pool_indices.shape[1])
         # pool_indices already has correct values; set padding to -1.
         # Only track unchanged/changed-span uploads through DeviceCopyBuffer when
         # DSA_BLOCK_TABLE is merged into an open pack; draft replay and eager
